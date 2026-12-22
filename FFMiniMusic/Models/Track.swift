@@ -1,0 +1,135 @@
+import Foundation
+
+enum TrackSource: String, Codable, CaseIterable, Hashable, Sendable {
+    case localFile
+    case appleMusic
+    case googleDrive
+
+    var displayName: String {
+        switch self {
+        case .localFile: return "Local"
+        case .appleMusic: return "Apple Music"
+        case .googleDrive: return "Google Drive"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .localFile: return "folder.fill"
+        case .appleMusic: return "music.note"
+        case .googleDrive: return "externaldrive.fill.badge.icloud"
+        }
+    }
+}
+
+struct Track: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    var title: String
+    var artist: String
+    var album: String
+    var duration: TimeInterval
+    let source: TrackSource
+
+    /// Path relative to the app's Documents directory (for local imports and offline Drive copies).
+    var localRelativePath: String?
+
+    /// Persistent `ipod-library://` URL string for non-DRM Apple Music library items.
+    var assetURLString: String?
+
+    /// Google Drive file identifier when `source == .googleDrive`.
+    var driveFileId: String?
+
+    var mimeType: String?
+    var fileExtension: String?
+    var fileSize: Int64?
+
+    /// Artwork image path relative to the app's Documents directory.
+    var artworkRelativePath: String?
+
+    var dateAdded: Date
+
+    init(
+        id: String = UUID().uuidString,
+        title: String,
+        artist: String = "",
+        album: String = "",
+        duration: TimeInterval = 0,
+        source: TrackSource,
+        localRelativePath: String? = nil,
+        assetURLString: String? = nil,
+        driveFileId: String? = nil,
+        mimeType: String? = nil,
+        fileExtension: String? = nil,
+        fileSize: Int64? = nil,
+        artworkRelativePath: String? = nil,
+        dateAdded: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.duration = duration
+        self.source = source
+        self.localRelativePath = localRelativePath
+        self.assetURLString = assetURLString
+        self.driveFileId = driveFileId
+        self.mimeType = mimeType
+        self.fileExtension = fileExtension
+        self.fileSize = fileSize
+        self.artworkRelativePath = artworkRelativePath
+        self.dateAdded = dateAdded
+    }
+
+    static var documentsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    var resolvedLocalURL: URL? {
+        guard let localRelativePath else { return nil }
+        return Self.documentsDirectory.appendingPathComponent(localRelativePath)
+    }
+
+    var resolvedArtworkURL: URL? {
+        guard let artworkRelativePath else { return nil }
+        return Self.documentsDirectory.appendingPathComponent(artworkRelativePath)
+    }
+
+    var resolvedAssetURL: URL? {
+        guard let assetURLString else { return nil }
+        return URL(string: assetURLString)
+    }
+
+    var hasLocalFileOnDisk: Bool {
+        guard let url = resolvedLocalURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    var displayArtist: String {
+        artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Unknown Artist" : artist
+    }
+
+    var displayAlbum: String {
+        album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Unknown Album" : album
+    }
+
+    var formattedDuration: String {
+        Self.formatTime(duration)
+    }
+
+    var formattedFileSize: String? {
+        guard let fileSize, fileSize > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+    }
+
+    static func formatTime(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%d:%02d", minutes, secs)
+    }
+}

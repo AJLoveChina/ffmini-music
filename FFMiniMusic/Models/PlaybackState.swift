@@ -1,0 +1,163 @@
+import Foundation
+
+enum RepeatMode: String, CaseIterable, Codable, Sendable {
+    case off
+    case all
+    case one
+
+    func next() -> RepeatMode {
+        switch self {
+        case .off: return .all
+        case .all: return .one
+        case .one: return .off
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .off: return "repeat"
+        case .all: return "repeat"
+        case .one: return "repeat.1"
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .off: return "Repeat Off"
+        case .all: return "Repeat All"
+        case .one: return "Repeat One"
+        }
+    }
+}
+
+enum PlaybackStatus: Equatable, Sendable {
+    case idle
+    case loading(progress: Double?)
+    case playing
+    case paused
+    case failed(String)
+
+    var isPlaying: Bool {
+        if case .playing = self { return true }
+        return false
+    }
+
+    var isLoading: Bool {
+        if case .loading = self { return true }
+        return false
+    }
+}
+
+struct PlaybackQueue: Sendable {
+    private(set) var originalTracks: [Track] = []
+    private(set) var activeTracks: [Track] = []
+    private(set) var currentIndex: Int?
+    var isShuffleEnabled: Bool = false
+    var repeatMode: RepeatMode = .off
+
+    var currentTrack: Track? {
+        guard let currentIndex, activeTracks.indices.contains(currentIndex) else { return nil }
+        return activeTracks[currentIndex]
+    }
+
+    mutating func setQueue(_ tracks: [Track], startingAt trackID: String?) {
+        originalTracks = tracks
+        if isShuffleEnabled {
+            rebuildShuffledOrder(keepingTrackID: trackID)
+        } else {
+            activeTracks = tracks
+            if let trackID, let idx = activeTracks.firstIndex(where: { $0.id == trackID }) {
+                currentIndex = idx
+            } else {
+                currentIndex = activeTracks.isEmpty ? nil : 0
+            }
+        }
+    }
+
+    mutating func toggleShuffle() {
+        let currentID = currentTrack?.id
+        isShuffleEnabled.toggle()
+        if isShuffleEnabled {
+            rebuildShuffledOrder(keepingTrackID: currentID)
+        } else {
+            activeTracks = originalTracks
+            if let currentID, let idx = activeTracks.firstIndex(where: { $0.id == currentID }) {
+                currentIndex = idx
+            } else {
+                currentIndex = activeTracks.isEmpty ? nil : 0
+            }
+        }
+    }
+
+    mutating func updateTrack(_ updated: Track) {
+        if let idx = originalTracks.firstIndex(where: { $0.id == updated.id }) {
+            originalTracks[idx] = updated
+        }
+        if let idx = activeTracks.firstIndex(where: { $0.id == updated.id }) {
+            activeTracks[idx] = updated
+        }
+    }
+
+    mutating func selectTrack(at index: Int) -> Track? {
+        guard activeTracks.indices.contains(index) else { return nil }
+        currentIndex = index
+        return activeTracks[index]
+    }
+
+    mutating func advance(manual: Bool) -> Track? {
+        guard !activeTracks.isEmpty, let current = currentIndex else { return nil }
+
+        if !manual, repeatMode == .one {
+            return activeTracks[current]
+        }
+
+        let next = current + 1
+        if next < activeTracks.count {
+            currentIndex = next
+            return activeTracks[next]
+        }
+
+        if repeatMode == .all || (manual && repeatMode == .one) {
+            currentIndex = 0
+            return activeTracks[0]
+        }
+
+        return nil
+    }
+
+    mutating func retreat() -> Track? {
+        guard !activeTracks.isEmpty, let current = currentIndex else { return nil }
+
+        let prev = current - 1
+        if prev >= 0 {
+            currentIndex = prev
+            return activeTracks[prev]
+        }
+
+        if repeatMode == .all {
+            let last = activeTracks.count - 1
+            currentIndex = last
+            return activeTracks[last]
+        }
+
+        return activeTracks[0]
+    }
+
+    private mutating func rebuildShuffledOrder(keepingTrackID: String?) {
+        guard !originalTracks.isEmpty else {
+            activeTracks = []
+            currentIndex = nil
+            return
+        }
+
+        if let keepingTrackID, let kept = originalTracks.first(where: { $0.id == keepingTrackID }) {
+            var remaining = originalTracks.filter { $0.id != keepingTrackID }
+            remaining.shuffle()
+            activeTracks = [kept] + remaining
+            currentIndex = 0
+        } else {
+            activeTracks = originalTracks.shuffled()
+            currentIndex = 0
+        }
+    }
+}

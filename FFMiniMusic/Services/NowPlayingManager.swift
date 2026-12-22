@@ -1,0 +1,110 @@
+import Foundation
+import MediaPlayer
+import UIKit
+
+@MainActor
+final class NowPlayingManager {
+    struct Handlers {
+        var onPlay: () -> Void
+        var onPause: () -> Void
+        var onTogglePlayPause: () -> Void
+        var onNextTrack: () -> Void
+        var onPreviousTrack: () -> Void
+        var onSeek: (TimeInterval) -> Void
+    }
+
+    private var isConfigured = false
+    private var artworkCache: [String: MPMediaItemArtwork] = [:]
+
+    func configureRemoteCommands(_ handlers: Handlers) {
+        guard !isConfigured else { return }
+        isConfigured = true
+
+        let commandCenter = MPRemoteCommandCenter.shared()
+
+        commandCenter.playCommand.isEnabled = true
+        commandCenter.playCommand.addTarget { _ in
+            Task { @MainActor in handlers.onPlay() }
+            return .success
+        }
+
+        commandCenter.pauseCommand.isEnabled = true
+        commandCenter.pauseCommand.addTarget { _ in
+            Task { @MainActor in handlers.onPause() }
+            return .success
+        }
+
+        commandCenter.togglePlayPauseCommand.isEnabled = true
+        commandCenter.togglePlayPauseCommand.addTarget { _ in
+            Task { @MainActor in handlers.onTogglePlayPause() }
+            return .success
+        }
+
+        commandCenter.nextTrackCommand.isEnabled = true
+        commandCenter.nextTrackCommand.addTarget { _ in
+            Task { @MainActor in handlers.onNextTrack() }
+            return .success
+        }
+
+        commandCenter.previousTrackCommand.isEnabled = true
+        commandCenter.previousTrackCommand.addTarget { _ in
+            Task { @MainActor in handlers.onPreviousTrack() }
+            return .success
+        }
+
+        commandCenter.changePlaybackPositionCommand.isEnabled = true
+        commandCenter.changePlaybackPositionCommand.addTarget { event in
+            guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            let targetTime = positionEvent.positionTime
+            Task { @MainActor in handlers.onSeek(targetTime) }
+            return .success
+        }
+    }
+
+    func update(
+        track: Track?,
+        elapsedTime: TimeInterval,
+        duration: TimeInterval,
+        isPlaying: Bool
+    ) {
+        guard let track else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.displayArtist,
+            MPMediaItemPropertyAlbumTitle: track.displayAlbum,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
+        ]
+
+        if duration > 0 && duration.isFinite {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+
+        if let artwork = loadArtwork(for: track) {
+            info[MPMediaItemPropertyArtwork] = artwork
+        }
+
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func loadArtwork(for track: Track) -> MPMediaItemArtwork? {
+        if let cached = artworkCache[track.id] {
+            return cached
+        }
+        guard let url = track.resolvedArtworkURL,
+              let data = try? Data(contentsOf: url),
+              let image = UIImage(data: data) else {
+            return nil
+        }
+        let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        artworkCache[track.id] = artwork
+        return artwork
+    }
+}
