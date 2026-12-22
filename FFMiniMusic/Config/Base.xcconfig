@@ -1,0 +1,7 @@
+// Shared base configuration tracked in Git (contains safe placeholders only).
+// Local credentials and Xcode Cloud secrets override these via optional Secrets.xcconfig.
+
+GOOGLE_CLIENT_ID = YOUR_IOS_CLIENT_ID.apps.googleusercontent.com
+GOOGLE_REVERSED_CLIENT_ID = com.googleusercontent.apps.YOUR_IOS_CLIENT_ID
+
+#include? "Secrets.xcconfig"
