@@ -1,7 +1,5 @@
 import Foundation
-import GoogleAPIClientForREST_Drive
 import GoogleSignIn
-import GTMSessionFetcherCore
 import Observation
 
 enum DriveQueryBuilder {
@@ -29,14 +27,129 @@ enum DriveQueryBuilder {
     }
 }
 
+struct DriveFileListResponse: Decodable, Sendable {
+    struct RawFile: Decodable, Sendable {
+        let id: String?
+        let name: String?
+        let mimeType: String?
+        let size: Int64?
+        let modifiedTime: String?
+        let fileExtension: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, name, mimeType, size, modifiedTime, fileExtension
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.id = try container.decodeIfPresent(String.self, forKey: .id)
+            self.name = try container.decodeIfPresent(String.self, forKey: .name)
+            self.mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType)
+            self.modifiedTime = try container.decodeIfPresent(String.self, forKey: .modifiedTime)
+            self.fileExtension = try container.decodeIfPresent(String.self, forKey: .fileExtension)
+
+            if let intVal = try? container.decodeIfPresent(Int64.self, forKey: .size) {
+                self.size = intVal
+            } else if let strVal = try? container.decodeIfPresent(String.self, forKey: .size) {
+                self.size = Int64(strVal)
+            } else {
+                self.size = nil
+            }
+        }
+    }
+
+    let nextPageToken: String?
+    let files: [RawFile]?
+
+    func toDriveItems(includeFolders: Bool) -> [DriveItem] {
+        let fractionalFormatter = ISO8601DateFormatter()
+        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let standardFormatter = ISO8601DateFormatter()
+        standardFormatter.formatOptions = [.withInternetDateTime]
+
+        return (files ?? []).compactMap { file in
+            guard let id = file.id, let name = file.name, let mimeType = file.mimeType else {
+                return nil
+            }
+            let parsedDate: Date? = file.modifiedTime.flatMap {
+                fractionalFormatter.date(from: $0) ?? standardFormatter.date(from: $0)
+            }
+            let item = DriveItem(
+                id: id,
+                name: name,
+                mimeType: mimeType,
+                size: file.size,
+                modifiedTime: parsedDate,
+                fileExtension: file.fileExtension
+            )
+            if item.isFolder {
+                return includeFolders ? item : nil
+            }
+            return item.isAudio ? item : nil
+        }
+    }
+}
+
+private struct DriveAPIErrorEnvelope: Decodable {
+    struct Body: Decodable {
+        let code: Int?
+        let message: String?
+    }
+    let error: Body?
+}
+
+/// Thread-safe `URLSessionTaskDelegate` that observes download progress via KVO for `URLSession.download(for:delegate:)`.
+private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var observation: NSKeyValueObservation?
+    private let expectedSize: Int64?
+    private let onProgress: @Sendable (Double) -> Void
+
+    init(expectedSize: Int64?, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.expectedSize = expectedSize
+        self.onProgress = onProgress
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        let expected = expectedSize
+        let callback = onProgress
+        let obs = task.observe(\.countOfBytesReceived, options: [.new]) { task, _ in
+            let received = task.countOfBytesReceived
+            let denominator = task.countOfBytesExpectedToReceive > 0
+                ? task.countOfBytesExpectedToReceive
+                : (expected ?? 0)
+            guard denominator > 0 else { return }
+            let fraction = min(1.0, max(0.0, Double(received) / Double(denominator)))
+            callback(fraction)
+        }
+        lock.lock()
+        observation = obs
+        lock.unlock()
+    }
+
+    func invalidate() {
+        lock.lock()
+        observation?.invalidate()
+        observation = nil
+        lock.unlock()
+    }
+
+    deinit {
+        observation?.invalidate()
+    }
+}
+
 @MainActor
 @Observable
 final class GoogleDriveService: DriveAudioResolving {
+    private static let driveFilesEndpoint = "https://www.googleapis.com/drive/v3/files"
+
     private(set) var activeDownloads: [String: Double] = [:]
     private(set) var offlineFileIDs: Set<String> = []
     private(set) var cachedFileIDs: Set<String> = []
 
-    private let driveService = GTLRDriveService()
+    private var currentUser: GIDGoogleUser?
+    private let session: URLSession
     private let fileManager = FileManager.default
     private let cacheDirectory: URL
     private let offlineDirectory: URL
@@ -46,16 +159,15 @@ final class GoogleDriveService: DriveAudioResolving {
     init(
         cacheDirectory: URL? = nil,
         documentsDirectory: URL = Track.documentsDirectory,
-        libraryService: LocalMusicLibraryService? = nil
+        libraryService: LocalMusicLibraryService? = nil,
+        session: URLSession = .shared
     ) {
         let defaultCacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         self.cacheDirectory = cacheDirectory ?? defaultCacheRoot.appendingPathComponent("DriveAudioCache", isDirectory: true)
         self.documentsDirectory = documentsDirectory
         self.offlineDirectory = documentsDirectory.appendingPathComponent("DriveOffline", isDirectory: true)
         self.libraryService = libraryService
-
-        driveService.shouldFetchNextPages = false
-        driveService.isRetryEnabled = true
+        self.session = session
 
         ensureDirectoriesExist()
         refreshStorageIndexes()
@@ -66,7 +178,7 @@ final class GoogleDriveService: DriveAudioResolving {
     }
 
     func updateAuthorizer(from user: GIDGoogleUser?) {
-        driveService.authorizer = user?.fetcherAuthorizer
+        self.currentUser = user
     }
 
     private func ensureDirectoriesExist() {
@@ -94,83 +206,76 @@ final class GoogleDriveService: DriveAudioResolving {
         cachedFileIDs.contains(fileId)
     }
 
-    // MARK: - Browse & Search (Google Drive SDK)
+    // MARK: - Browse & Search (Google Drive REST API v3 via URLSession)
 
     func listItems(
         inFolder folderID: String = DriveFolderCrumb.root.id,
         pageToken: String? = nil
     ) async throws -> (items: [DriveItem], nextPageToken: String?) {
-        try ensureAuthorized()
-
-        let query = GTLRDriveQuery_FilesList.query()
-        query.q = DriveQueryBuilder.folderListingQuery(folderID: folderID)
-        query.fields = "nextPageToken, files(id, name, mimeType, size, modifiedTime, fileExtension)"
-        query.orderBy = "folder, name_natural"
-        query.pageSize = 100
-        query.spaces = "drive"
-        query.pageToken = pageToken
-
-        return try await executeListQuery(query, includeFolders: true)
+        let queryItems = Self.buildListQueryItems(
+            q: DriveQueryBuilder.folderListingQuery(folderID: folderID),
+            orderBy: "folder,name_natural",
+            pageSize: 100,
+            pageToken: pageToken
+        )
+        return try await executeListRequest(queryItems: queryItems, includeFolders: true)
     }
 
     func searchAudioFiles(
         keyword: String,
         pageToken: String? = nil
     ) async throws -> (items: [DriveItem], nextPageToken: String?) {
-        try ensureAuthorized()
-
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return ([], nil)
         }
 
-        let query = GTLRDriveQuery_FilesList.query()
-        query.q = DriveQueryBuilder.audioSearchQuery(keyword: trimmed)
-        query.fields = "nextPageToken, files(id, name, mimeType, size, modifiedTime, fileExtension)"
-        query.orderBy = "modifiedTime desc"
-        query.pageSize = 50
-        query.spaces = "drive"
-        query.pageToken = pageToken
-
-        return try await executeListQuery(query, includeFolders: false)
+        let queryItems = Self.buildListQueryItems(
+            q: DriveQueryBuilder.audioSearchQuery(keyword: trimmed),
+            orderBy: "modifiedTime desc",
+            pageSize: 50,
+            pageToken: pageToken
+        )
+        return try await executeListRequest(queryItems: queryItems, includeFolders: false)
     }
 
-    private func executeListQuery(
-        _ query: GTLRDriveQuery_FilesList,
+    static func buildListQueryItems(
+        q: String,
+        orderBy: String,
+        pageSize: Int,
+        pageToken: String?
+    ) -> [URLQueryItem] {
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "q", value: q),
+            URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,mimeType,size,modifiedTime,fileExtension)"),
+            URLQueryItem(name: "orderBy", value: orderBy),
+            URLQueryItem(name: "pageSize", value: String(pageSize)),
+            URLQueryItem(name: "spaces", value: "drive"),
+            URLQueryItem(name: "supportsAllDrives", value: "true"),
+            URLQueryItem(name: "includeItemsFromAllDrives", value: "true")
+        ]
+        if let pageToken, !pageToken.isEmpty {
+            items.append(URLQueryItem(name: "pageToken", value: pageToken))
+        }
+        return items
+    }
+
+    private func executeListRequest(
+        queryItems: [URLQueryItem],
         includeFolders: Bool
     ) async throws -> (items: [DriveItem], nextPageToken: String?) {
-        try await withCheckedThrowingContinuation { continuation in
-            driveService.executeQuery(query) { _, object, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                guard let fileList = object as? GTLRDrive_FileList else {
-                    continuation.resume(returning: ([], nil))
-                    return
-                }
-
-                let mapped: [DriveItem] = (fileList.files ?? []).compactMap { file in
-                    guard let id = file.identifier, let name = file.name, let mimeType = file.mimeType else {
-                        return nil
-                    }
-                    let item = DriveItem(
-                        id: id,
-                        name: name,
-                        mimeType: mimeType,
-                        size: file.size?.int64Value,
-                        modifiedTime: file.modifiedTime?.date,
-                        fileExtension: file.fileExtension
-                    )
-                    if item.isFolder {
-                        return includeFolders ? item : nil
-                    }
-                    return item.isAudio ? item : nil
-                }
-
-                continuation.resume(returning: (mapped, fileList.nextPageToken))
-            }
+        guard var components = URLComponents(string: Self.driveFilesEndpoint) else {
+            throw DriveError.invalidRequestURL
         }
+        components.queryItems = queryItems
+        guard let url = components.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        let data = try await performAuthorizedDataRequest(url: url)
+        let decoded = try JSONDecoder().decode(DriveFileListResponse.self, from: data)
+        let mapped = decoded.toDriveItems(includeFolders: includeFolders)
+        return (mapped, decoded.nextPageToken)
     }
 
     // MARK: - Cache on Play & Offline Downloads
@@ -179,7 +284,7 @@ final class GoogleDriveService: DriveAudioResolving {
         for track: Track,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
-        guard let fileId = track.driveFileId else {
+        guard let fileId = track.driveFileId, !fileId.isEmpty else {
             throw DriveError.missingFileID
         }
 
@@ -261,7 +366,7 @@ final class GoogleDriveService: DriveAudioResolving {
         return "DriveOffline/\(url.lastPathComponent)"
     }
 
-    // MARK: - Media Download via GTLRDriveService + GTMSessionFetcher
+    // MARK: - Media Download via Native URLSession
 
     private func downloadMedia(
         fileId: String,
@@ -269,64 +374,155 @@ final class GoogleDriveService: DriveAudioResolving {
         to destinationURL: URL,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        try ensureAuthorized()
         ensureDirectoriesExist()
 
-        let query = GTLRDriveQuery_FilesGet.queryForMedia(withFileId: fileId)
-        let request = await driveService.request(for: query) as URLRequest
-        let fetcher = driveService.fetcherService.fetcher(with: request)
-
-        let tempURL = fileManager.temporaryDirectory
-            .appendingPathComponent("ffmini-\(UUID().uuidString)-\(destinationURL.lastPathComponent)")
-        fetcher.destinationFileURL = tempURL
+        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)") else {
+            throw DriveError.invalidRequestURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "alt", value: "media"),
+            URLQueryItem(name: "supportsAllDrives", value: "true")
+        ]
+        guard let mediaURL = components.url else {
+            throw DriveError.invalidRequestURL
+        }
 
         activeDownloads[fileId] = 0.0
         defer {
             activeDownloads.removeValue(forKey: fileId)
         }
 
-        fetcher.downloadProgressBlock = { [weak self] _, totalBytesWritten, totalBytesExpectedToWrite in
-            let denominator = totalBytesExpectedToWrite > 0
-                ? totalBytesExpectedToWrite
-                : (expectedSize ?? 0)
-            guard denominator > 0 else { return }
-            let fraction = min(1.0, max(0.0, Double(totalBytesWritten) / Double(denominator)))
+        let reportProgress: @Sendable (Double) -> Void = { [weak self] fraction in
             progress(fraction)
             Task { @MainActor [weak self] in
                 self?.activeDownloads[fileId] = fraction
             }
         }
 
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                fetcher.beginFetch { _, error in
-                    if let error {
-                        try? FileManager.default.removeItem(at: tempURL)
-                        continuation.resume(throwing: error)
-                        return
-                    }
-                    continuation.resume(returning: ())
-                }
+        let tempFileURL = try await performAuthorizedDownload(
+            url: mediaURL,
+            expectedSize: expectedSize,
+            onProgress: reportProgress
+        )
+
+        defer {
+            if fileManager.fileExists(atPath: tempFileURL.path) {
+                try? fileManager.removeItem(at: tempFileURL)
             }
-        } onCancel: {
-            fetcher.stopFetching()
-            try? FileManager.default.removeItem(at: tempURL)
         }
+
+        try Task.checkCancellation()
 
         if fileManager.fileExists(atPath: destinationURL.path) {
             try fileManager.removeItem(at: destinationURL)
         }
-        try fileManager.moveItem(at: tempURL, to: destinationURL)
+        try fileManager.moveItem(at: tempFileURL, to: destinationURL)
         progress(1.0)
     }
 
-    // MARK: - Helpers
+    // MARK: - Authorized HTTP Helpers
 
-    private func ensureAuthorized() throws {
-        guard driveService.authorizer != nil else {
+    private func validAccessToken() async throws -> String {
+        guard let user = currentUser ?? GIDSignIn.sharedInstance.currentUser else {
             throw DriveError.notSignedIn
         }
+        let refreshedUser = try await user.refreshTokensIfNeeded()
+        currentUser = refreshedUser
+        let token = refreshedUser.accessToken.tokenString
+        guard !token.isEmpty else {
+            throw DriveError.notSignedIn
+        }
+        return token
     }
+
+    private func performAuthorizedDataRequest(url: URL, allowRetry: Bool = true) async throws -> Data {
+        let token = try await validAccessToken()
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 30
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw DriveError.invalidResponse
+        }
+
+        if http.statusCode == 401 && allowRetry {
+            return try await performAuthorizedDataRequest(url: url, allowRetry: false)
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            throw Self.parseAPIError(statusCode: http.statusCode, data: data)
+        }
+
+        return data
+    }
+
+    private func performAuthorizedDownload(
+        url: URL,
+        expectedSize: Int64?,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        allowRetry: Bool = true
+    ) async throws -> URL {
+        let token = try await validAccessToken()
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 120
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        let delegate = DownloadProgressDelegate(expectedSize: expectedSize, onProgress: onProgress)
+        defer { delegate.invalidate() }
+
+        let (downloadedTempURL, response) = try await session.download(for: request, delegate: delegate)
+
+        guard let http = response as? HTTPURLResponse else {
+            try? fileManager.removeItem(at: downloadedTempURL)
+            throw DriveError.invalidResponse
+        }
+
+        if http.statusCode == 401 && allowRetry {
+            try? fileManager.removeItem(at: downloadedTempURL)
+            return try await performAuthorizedDownload(
+                url: url,
+                expectedSize: expectedSize,
+                onProgress: onProgress,
+                allowRetry: false
+            )
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            let errorData = (try? Data(contentsOf: downloadedTempURL)) ?? Data()
+            try? fileManager.removeItem(at: downloadedTempURL)
+            throw Self.parseAPIError(statusCode: http.statusCode, data: errorData)
+        }
+
+        // Copy out of URLSession's ephemeral location into our own temp path so it survives across awaits.
+        let safeTempURL = fileManager.temporaryDirectory
+            .appendingPathComponent("ffmini-download-\(UUID().uuidString)")
+        try fileManager.moveItem(at: downloadedTempURL, to: safeTempURL)
+        return safeTempURL
+    }
+
+    private static func parseAPIError(statusCode: Int, data: Data) -> DriveError {
+        if let envelope = try? JSONDecoder().decode(DriveAPIErrorEnvelope.self, from: data),
+           let message = envelope.error?.message,
+           !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .apiError(statusCode: statusCode, message: message)
+        }
+        if statusCode == 401 {
+            return .apiError(statusCode: statusCode, message: "Your Google session expired. Please sign in again.")
+        }
+        if statusCode == 403 {
+            return .apiError(statusCode: statusCode, message: "Google Drive access was denied (HTTP 403). Check Drive permissions and API access.")
+        }
+        return .apiError(statusCode: statusCode, message: "Google Drive returned HTTP \(statusCode).")
+    }
+
+    // MARK: - Helpers
 
     private func existingFileURL(forFileID fileId: String, in directory: URL) -> URL? {
         guard let files = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
@@ -367,6 +563,9 @@ final class GoogleDriveService: DriveAudioResolving {
         case notSignedIn
         case missingFileID
         case notAnAudioFile
+        case invalidRequestURL
+        case invalidResponse
+        case apiError(statusCode: Int, message: String)
 
         var errorDescription: String? {
             switch self {
@@ -376,6 +575,12 @@ final class GoogleDriveService: DriveAudioResolving {
                 return "Invalid Google Drive file identifier."
             case .notAnAudioFile:
                 return "The selected Google Drive item is not an audio file."
+            case .invalidRequestURL:
+                return "Could not construct a valid Google Drive request URL."
+            case .invalidResponse:
+                return "Received an unexpected response from Google Drive."
+            case .apiError(_, let message):
+                return message
             }
         }
     }

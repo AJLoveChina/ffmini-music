@@ -1,5 +1,4 @@
 import Foundation
-import GoogleAPIClientForREST_Drive
 import GoogleSignIn
 import Observation
 import UIKit
@@ -8,7 +7,8 @@ import UIKit
 @MainActor
 @Observable
 final class GoogleAuthService {
-    static let requiredDriveScopes = [kGTLRAuthScopeDriveReadonly]
+    static let driveReadOnlyScope = "https://www.googleapis.com/auth/drive.readonly"
+    static let requiredDriveScopes = [driveReadOnlyScope]
 
     private(set) var isSignedIn = false
     private(set) var hasDriveScope = false
@@ -21,24 +21,33 @@ final class GoogleAuthService {
     let config: AppConfig
     var onUserChanged: ((GIDGoogleUser?) -> Void)?
 
+    /// Guards `GIDSignIn.handle(_:)` against duplicate redirect deliveries after `ASWebAuthenticationSession`
+    /// already finished (prevents `OIDAuthorizationSession` NSException crash on iOS 17/18+).
+    private var isInteractiveAuthInProgress = false
+
     var isConfigured: Bool {
-        config.isGoogleSignInConfigured
+        config.isGoogleSignInConfigured && config.hasRegisteredCallbackURLScheme
     }
 
     init(config: AppConfig = .current) {
         self.config = config
-        if config.isGoogleSignInConfigured {
+        if isConfigured {
             GIDSignIn.sharedInstance.configuration = GIDConfiguration(clientID: config.googleClientID)
         }
     }
 
     func handleOpenURL(_ url: URL) -> Bool {
-        guard config.isGoogleSignInConfigured else { return false }
+        guard isConfigured, isInteractiveAuthInProgress else { return false }
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == config.expectedReversedClientID.lowercased() else {
+            return false
+        }
         return GIDSignIn.sharedInstance.handle(url)
     }
 
     func restorePreviousSignIn() async {
-        guard config.isGoogleSignInConfigured else { return }
+        guard isConfigured, !isBusy else { return }
+        ensureSDKConfiguration()
         isBusy = true
         defer { isBusy = false }
 
@@ -52,8 +61,9 @@ final class GoogleAuthService {
     }
 
     func signIn() async {
-        guard config.isGoogleSignInConfigured else {
-            errorMessage = "Google OAuth Client ID is not configured yet. Update FFMiniMusic/Config/Secrets.xcconfig first."
+        guard !isBusy else { return }
+        guard isConfigured else {
+            errorMessage = "Google OAuth Client ID or URL scheme is not configured properly. Check GOOGLE_CLIENT_ID and CFBundleURLSchemes."
             return
         }
         guard let presentingVC = Self.topViewController() else {
@@ -61,9 +71,14 @@ final class GoogleAuthService {
             return
         }
 
+        ensureSDKConfiguration()
         isBusy = true
+        isInteractiveAuthInProgress = true
         errorMessage = nil
-        defer { isBusy = false }
+        defer {
+            isInteractiveAuthInProgress = false
+            isBusy = false
+        }
 
         do {
             let result = try await GIDSignIn.sharedInstance.signIn(
@@ -81,19 +96,39 @@ final class GoogleAuthService {
     }
 
     func requestDriveScopeIfNeeded() async {
-        guard config.isGoogleSignInConfigured,
-              let user = GIDSignIn.sharedInstance.currentUser,
-              !hasDriveScope,
-              let presentingVC = Self.topViewController() else {
+        guard !isBusy else { return }
+        guard isConfigured else {
+            errorMessage = "Google OAuth Client ID or URL scheme is not configured properly."
+            return
+        }
+        guard !hasDriveScope else { return }
+        guard let presentingVC = Self.topViewController() else {
+            errorMessage = "Unable to find an active window to present Google Sign-In."
             return
         }
 
+        ensureSDKConfiguration()
         isBusy = true
+        isInteractiveAuthInProgress = true
         errorMessage = nil
-        defer { isBusy = false }
+        defer {
+            isInteractiveAuthInProgress = false
+            isBusy = false
+        }
 
         do {
-            let result = try await user.addScopes(Self.requiredDriveScopes, presenting: presentingVC)
+            let result: GIDSignInResult
+            if let user = GIDSignIn.sharedInstance.currentUser,
+               user.configuration.clientID.caseInsensitiveCompare(config.googleClientID) == .orderedSame {
+                result = try await user.addScopes(Self.requiredDriveScopes, presenting: presentingVC)
+            } else {
+                // Avoids GoogleSignIn-iOS crash when a restored user lacks a matching GIDConfiguration.
+                result = try await GIDSignIn.sharedInstance.signIn(
+                    withPresenting: presentingVC,
+                    hint: GIDSignIn.sharedInstance.currentUser?.profile?.email,
+                    additionalScopes: Self.requiredDriveScopes
+                )
+            }
             applySignedInUser(result.user)
         } catch let error as NSError {
             if error.code == GIDSignInError.canceled.rawValue {
@@ -104,7 +139,7 @@ final class GoogleAuthService {
     }
 
     func signOut() {
-        if config.isGoogleSignInConfigured {
+        if isConfigured {
             GIDSignIn.sharedInstance.signOut()
         }
         errorMessage = nil
@@ -112,7 +147,7 @@ final class GoogleAuthService {
     }
 
     func disconnect() async {
-        guard config.isGoogleSignInConfigured else { return }
+        guard isConfigured, !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
 
@@ -121,34 +156,51 @@ final class GoogleAuthService {
         applySignedInUser(nil)
     }
 
+    private func ensureSDKConfiguration() {
+        GIDSignIn.sharedInstance.configuration = GIDConfiguration(clientID: config.googleClientID)
+    }
+
     private func applySignedInUser(_ user: GIDGoogleUser?) {
+        // Always update downstream Drive service authorizer/user BEFORE publishing UI state changes
+        // so DriveFolderView never mounts before credentials are attached.
+        onUserChanged?(user)
+
         if let user {
-            isSignedIn = true
             userName = user.profile?.name
             userEmail = user.profile?.email
-            userAvatarURL = user.profile?.imageURL(withDimension: 120)
+            userAvatarURL = (user.profile?.hasImage == true)
+                ? user.profile?.imageURL(withDimension: 120)
+                : nil
             let granted = user.grantedScopes ?? []
             hasDriveScope = Self.requiredDriveScopes.allSatisfy { granted.contains($0) }
-            onUserChanged?(user)
+            isSignedIn = true
         } else {
             isSignedIn = false
             hasDriveScope = false
             userName = nil
             userEmail = nil
             userAvatarURL = nil
-            onUserChanged?(nil)
         }
     }
 
     private static func topViewController() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let keyWindow = scenes
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow) ?? scenes.first?.windows.first
+        let windowScenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
 
-        var top = keyWindow?.rootViewController
-        while let presented = top?.presentedViewController {
+        let activeScenes = windowScenes.filter { $0.activationState == .foregroundActive }
+        let candidateScenes = activeScenes.isEmpty ? windowScenes : activeScenes
+
+        let keyWindow = candidateScenes
+            .flatMap(\.windows)
+            .first(where: { $0.isKeyWindow && !$0.isHidden && $0.rootViewController != nil })
+            ?? candidateScenes.flatMap(\.windows).first(where: { !$0.isHidden && $0.rootViewController != nil })
+
+        guard var top = keyWindow?.rootViewController else { return nil }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
             top = presented
+        }
+        guard top.viewIfLoaded?.window != nil || keyWindow?.rootViewController === top else {
+            return keyWindow?.rootViewController
         }
         return top
     }

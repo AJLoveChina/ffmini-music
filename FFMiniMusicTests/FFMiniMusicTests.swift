@@ -156,4 +156,137 @@ final class FFMiniMusicTests: XCTestCase {
         reloadedLibrary.removeTrack(imported)
         XCTAssertTrue(reloadedLibrary.tracks.isEmpty)
     }
+
+    // MARK: - CJK Encoding & ID3 Tag Tests
+
+    func testCJKMojibakeRepairForUTF8AndGBK() throws {
+        // UTF-8 bytes misread as ISO-8859-1
+        let utf8Bytes = Data("中文歌曲".utf8)
+        let utf8Mojibake = try XCTUnwrap(String(data: utf8Bytes, encoding: .isoLatin1))
+        XCTAssertEqual(CJKTextDecoder.repairMojibakeIfNeeded(utf8Mojibake), "中文歌曲")
+
+        // GBK / GB18030 bytes for "周杰伦" (D6 DC BD DC C2 D7) and "晴天" (C7 E7 CC EC) misread as ISO-8859-1
+        let gbkArtist = Data([0xD6, 0xDC, 0xBD, 0xDC, 0xC2, 0xD7])
+        let gbkTitle = Data([0xC7, 0xE7, 0xCC, 0xEC])
+        let artistMojibake = try XCTUnwrap(String(data: gbkArtist, encoding: .isoLatin1))
+        let titleMojibake = try XCTUnwrap(String(data: gbkTitle, encoding: .isoLatin1))
+
+        let repaired = CJKTextDecoder.repairConsistentGroup(
+            [titleMojibake, artistMojibake, nil],
+            preferredLanguages: ["en-US"]
+        )
+        XCTAssertEqual(repaired[0], "晴天")
+        XCTAssertEqual(repaired[1], "周杰伦")
+    }
+
+    func testCJKMojibakeRepairForJapaneseShiftJIS() throws {
+        // Shift-JIS bytes for "さくら" (82 B3 82 AD 82 E7)
+        let sjisBytes = Data([0x82, 0xB3, 0x82, 0xAD, 0x82, 0xE7])
+        let mojibake = try XCTUnwrap(String(data: sjisBytes, encoding: .isoLatin1))
+        XCTAssertEqual(
+            CJKTextDecoder.repairMojibakeIfNeeded(mojibake, preferredLanguages: ["en-US"]),
+            "さくら"
+        )
+    }
+
+    func testWesternEuropeanLatin1TitlesArePreserved() {
+        XCTAssertEqual(CJKTextDecoder.repairMojibakeIfNeeded("Café"), "Café")
+        XCTAssertEqual(CJKTextDecoder.repairMojibakeIfNeeded("Björk"), "Björk")
+        XCTAssertEqual(CJKTextDecoder.repairMojibakeIfNeeded("Champs-Élysées"), "Champs-Élysées")
+        XCTAssertEqual(CJKTextDecoder.repairMojibakeIfNeeded("Über"), "Über")
+        XCTAssertEqual(CJKTextDecoder.repairMojibakeIfNeeded("Already 中文"), "Already 中文")
+    }
+
+    func testRawID3v23GBKExtraction() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-id3-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Build a minimal ID3v2.3 file with GBK bytes stored inside ISO-8859-1 (0x00) TIT2 and TPE1 frames.
+        let titleBytes: [UInt8] = [0x00, 0xC7, 0xE7, 0xCC, 0xEC] // 0x00 + "晴天" in GBK
+        let artistBytes: [UInt8] = [0x00, 0xD6, 0xDC, 0xBD, 0xDC, 0xC2, 0xD7] // 0x00 + "周杰伦" in GBK
+
+        func makeV23Frame(id: String, payload: [UInt8]) -> [UInt8] {
+            let size = payload.count
+            return Array(id.utf8)
+                + [UInt8((size >> 24) & 0xFF), UInt8((size >> 16) & 0xFF), UInt8((size >> 8) & 0xFF), UInt8(size & 0xFF)]
+                + [0x00, 0x00]
+                + payload
+        }
+
+        let frames = makeV23Frame(id: "TIT2", payload: titleBytes)
+            + makeV23Frame(id: "TPE1", payload: artistBytes)
+        let tagSize = frames.count
+        let header: [UInt8] = [
+            0x49, 0x44, 0x33, // "ID3"
+            0x03, 0x00,       // v2.3.0
+            0x00,             // flags
+            UInt8((tagSize >> 21) & 0x7F),
+            UInt8((tagSize >> 14) & 0x7F),
+            UInt8((tagSize >> 7) & 0x7F),
+            UInt8(tagSize & 0x7F)
+        ]
+
+        let mp3URL = tempDir.appendingPathComponent("gbk-sample.mp3")
+        try Data(header + frames).write(to: mp3URL)
+
+        let extracted = await AudioMetadataExtractor.extract(from: mp3URL)
+        XCTAssertEqual(extracted.title, "晴天")
+        XCTAssertEqual(extracted.artist, "周杰伦")
+    }
+
+    // MARK: - Drive REST Response Decoding Tests
+
+    func testDriveFileListResponseDecodingWithStringSizeAndCJK() throws {
+        let json = """
+        {
+          "nextPageToken": "page-2",
+          "files": [
+            {
+              "id": "folder1",
+              "name": "华语经典",
+              "mimeType": "application/vnd.google-apps.folder"
+            },
+            {
+              "id": "audio1",
+              "name": "01 - 晴天.flac",
+              "mimeType": "audio/flac",
+              "size": "34567890",
+              "modifiedTime": "2026-10-15T08:30:00.123Z",
+              "fileExtension": "flac"
+            },
+            {
+              "id": "doc1",
+              "name": "notes.txt",
+              "mimeType": "text/plain",
+              "size": "120"
+            }
+          ]
+        }
+        """
+
+        let response = try JSONDecoder().decode(DriveFileListResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(response.nextPageToken, "page-2")
+
+        let items = response.toDriveItems(includeFolders: true)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertTrue(items[0].isFolder)
+        XCTAssertEqual(items[0].displayTitle, "华语经典")
+        XCTAssertTrue(items[1].isAudio)
+        XCTAssertEqual(items[1].displayTitle, "01 - 晴天")
+        XCTAssertEqual(items[1].size, 34_567_890)
+        XCTAssertNotNil(items[1].modifiedTime)
+    }
+
+    func testAppConfigCaseInsensitiveSchemeMatching() {
+        let config = AppConfig(
+            googleClientID: "123456-AbC.apps.googleusercontent.com",
+            googleReversedClientID: "com.googleusercontent.apps.123456-abc",
+            registeredURLSchemes: ["com.googleusercontent.apps.123456-abc"]
+        )
+        XCTAssertTrue(config.isGoogleSignInConfigured)
+        XCTAssertTrue(config.hasRegisteredCallbackURLScheme)
+    }
 }
+

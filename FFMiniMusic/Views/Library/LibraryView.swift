@@ -72,7 +72,9 @@ struct LibraryView: View {
                         }
                     } label: {
                         Image(systemName: "plus.circle.fill")
-                            .font(.title3)
+                            .font(.system(size: 22, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
                     }
                     .accessibilityLabel("Import Music")
                 }
@@ -121,18 +123,25 @@ struct LibraryView: View {
                     isShowingFileImporter = true
                 } label: {
                     Label("Import from Files App", systemImage: "folder.badge.plus")
-                        .frame(maxWidth: 240)
+                        .font(.body.weight(.semibold))
+                        .frame(width: 240, height: 28)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
+                .controlSize(.large)
 
                 Button {
                     Task { await openAppleMusicPicker() }
                 } label: {
                     Label("Pick from Apple Music", systemImage: "music.note.list")
-                        .frame(maxWidth: 240)
+                        .font(.body.weight(.semibold))
+                        .frame(width: 240, height: 28)
                 }
                 .buttonStyle(.bordered)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
+                .controlSize(.large)
             }
+            .padding(.top, 4)
         }
     }
 
@@ -143,12 +152,14 @@ struct LibraryView: View {
                     HStack(spacing: 8) {
                         ForEach(LibraryFilter.allCases) { filter in
                             Button {
-                                selectedFilter = filter
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    selectedFilter = filter
+                                }
                             } label: {
                                 Text(filter.rawValue)
                                     .font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 34)
                                     .background(
                                         selectedFilter == filter
                                             ? Color.accentColor
@@ -169,7 +180,7 @@ struct LibraryView: View {
 
             if let importMessage = library.lastImportMessage {
                 Section {
-                    HStack {
+                    HStack(spacing: 10) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                         Text(importMessage)
@@ -179,10 +190,13 @@ struct LibraryView: View {
                             library.lastImportMessage = nil
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.caption)
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss")
                     }
                 }
             }

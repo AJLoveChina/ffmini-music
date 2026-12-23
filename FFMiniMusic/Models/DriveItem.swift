@@ -43,9 +43,10 @@ struct DriveItem: Identifiable, Hashable, Sendable {
     }
 
     var displayTitle: String {
-        guard !isFolder else { return name }
-        let stripped = (name as NSString).deletingPathExtension
-        return stripped.isEmpty ? name : stripped
+        let normalizedName = CJKTextDecoder.repairMojibakeIfNeeded(name)
+        guard !isFolder else { return normalizedName }
+        let stripped = (normalizedName as NSString).deletingPathExtension
+        return stripped.isEmpty ? normalizedName : stripped
     }
 
     var formattedSize: String? {

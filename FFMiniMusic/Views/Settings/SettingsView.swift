@@ -9,6 +9,12 @@ struct SettingsView: View {
     @State private var offlineSize: Int64 = 0
     @State private var showClearCacheConfirmation = false
 
+    private var appVersionText: String {
+        let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "\(shortVersion) (\(build))"
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -42,20 +48,28 @@ struct SettingsView: View {
                         }
 
                         if !googleAuth.hasDriveScope {
-                            Button("Grant Google Drive Access") {
+                            Button {
                                 Task { await googleAuth.requestDriveScopeIfNeeded() }
+                            } label: {
+                                Label("Grant Google Drive Access", systemImage: "lock.open.fill")
                             }
+                            .disabled(googleAuth.isBusy)
                         }
 
-                        Button("Sign Out", role: .destructive) {
+                        Button(role: .destructive) {
                             googleAuth.signOut()
+                        } label: {
+                            Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
                         }
+                        .disabled(googleAuth.isBusy)
                     } else {
                         LabeledContent("Status", value: "Not signed in")
 
                         if googleAuth.isConfigured {
-                            Button("Sign in with Google") {
+                            Button {
                                 Task { await googleAuth.signIn() }
+                            } label: {
+                                Label("Sign in with Google", systemImage: "person.badge.key.fill")
                             }
                             .disabled(googleAuth.isBusy)
                         } else {
@@ -71,8 +85,10 @@ struct SettingsView: View {
                     LabeledContent("Offline Drive Downloads", value: formatBytes(offlineSize))
                     LabeledContent("Drive Playback Cache", value: formatBytes(cacheSize))
 
-                    Button("Clear Drive Playback Cache", role: .destructive) {
+                    Button(role: .destructive) {
                         showClearCacheConfirmation = true
+                    } label: {
+                        Label("Clear Drive Playback Cache", systemImage: "trash")
                     }
                     .disabled(cacheSize == 0)
                 }
@@ -87,6 +103,7 @@ struct SettingsView: View {
 
                 Section("About") {
                     LabeledContent("App", value: "FFMini Music")
+                    LabeledContent("Version", value: appVersionText)
                     LabeledContent("Supported Audio", value: "MP3, M4A, AAC, FLAC, WAV, AIFF")
                 }
             }

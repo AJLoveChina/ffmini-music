@@ -3,6 +3,8 @@ import SwiftUI
 struct MiniPlayerBar: View {
     @Environment(AudioPlayerService.self) private var player
 
+    private let controlSize: CGFloat = 40
+
     var body: some View {
         if let track = player.currentTrack {
             VStack(spacing: 0) {
@@ -10,8 +12,8 @@ struct MiniPlayerBar: View {
                     ArtworkThumbnailView(
                         artworkURL: track.resolvedArtworkURL,
                         source: track.source,
-                        size: 42,
-                        cornerRadius: 8
+                        size: 44,
+                        cornerRadius: 10
                     )
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -27,30 +29,34 @@ struct MiniPlayerBar: View {
 
                     Spacer(minLength: 4)
 
-                    if player.isLoading {
-                        ProgressView()
-                            .frame(width: 32, height: 32)
-                    } else {
+                    HStack(spacing: 4) {
+                        if player.isLoading {
+                            ProgressView()
+                                .frame(width: controlSize, height: controlSize)
+                        } else {
+                            Button {
+                                player.togglePlayPause()
+                            } label: {
+                                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .frame(width: controlSize, height: controlSize)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+                        }
+
                         Button {
-                            player.togglePlayPause()
+                            player.nextTrack()
                         } label: {
-                            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.title3)
-                                .frame(width: 34, height: 34)
+                            Image(systemName: "forward.fill")
+                                .font(.system(size: 18, weight: .semibold))
+                                .frame(width: controlSize, height: controlSize)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+                        .accessibilityLabel("Next Track")
                     }
-
-                    Button {
-                        player.nextTrack()
-                    } label: {
-                        Image(systemName: "forward.fill")
-                            .font(.body)
-                            .frame(width: 30, height: 34)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Next Track")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -81,7 +87,7 @@ struct MiniPlayerBar: View {
     }
 
     private var progressFraction: CGFloat {
-        if let loadingProgress = player.loadingProgress {
+        if let loadingProgress = player.loadingProgress, loadingProgress.isFinite {
             return CGFloat(min(1, max(0, loadingProgress)))
         }
         guard player.duration > 0 else { return 0 }
@@ -93,7 +99,7 @@ struct MiniPlayerBar: View {
             return error
         }
         if player.isLoading {
-            if let pct = player.loadingProgress {
+            if let pct = player.loadingProgress, pct.isFinite {
                 return "Caching from Drive… \(Int((pct * 100).rounded()))%"
             }
             return "Loading audio…"

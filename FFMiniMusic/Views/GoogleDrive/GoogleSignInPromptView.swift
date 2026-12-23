@@ -47,10 +47,20 @@ struct GoogleSignInPromptView: View {
                         Button {
                             Task { await googleAuth.requestDriveScopeIfNeeded() }
                         } label: {
-                            Label("Grant Google Drive Access", systemImage: "lock.open.fill")
-                                .frame(maxWidth: .infinity)
+                            HStack(spacing: 10) {
+                                if googleAuth.isBusy {
+                                    ProgressView()
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: "lock.open.fill")
+                                }
+                                Text("Grant Google Drive Access")
+                                    .font(.body.weight(.semibold))
+                            }
+                            .frame(maxWidth: 320, minHeight: 28)
                         }
                         .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.roundedRectangle(radius: 12))
                         .controlSize(.large)
                         .disabled(googleAuth.isBusy)
                     }
@@ -68,11 +78,12 @@ struct GoogleSignInPromptView: View {
                                     Image(systemName: "person.badge.key.fill")
                                 }
                                 Text("Sign in with Google")
-                                    .fontWeight(.semibold)
+                                    .font(.body.weight(.semibold))
                             }
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: 320, minHeight: 28)
                         }
                         .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.roundedRectangle(radius: 12))
                         .controlSize(.large)
                         .disabled(googleAuth.isBusy)
 

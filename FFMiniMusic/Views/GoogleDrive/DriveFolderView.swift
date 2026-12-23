@@ -39,10 +39,16 @@ struct DriveFolderView: View {
                 } description: {
                     Text(errorMessage)
                 } actions: {
-                    Button("Try Again") {
+                    Button {
                         Task { await loadFolder(reset: true) }
+                    } label: {
+                        Text("Try Again")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 180, height: 28)
                     }
                     .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.roundedRectangle(radius: 12))
+                    .controlSize(.large)
                 }
             } else if displayedItems.isEmpty {
                 if isShowingSearch {
@@ -112,13 +118,18 @@ struct DriveFolderView: View {
                 if !folders.isEmpty {
                     Section("Folders") {
                         ForEach(folders) { item in
-                            NavigationLink(value: DriveFolderCrumb(id: item.id, name: item.name)) {
+                            NavigationLink(value: DriveFolderCrumb(id: item.id, name: item.displayTitle)) {
                                 HStack(spacing: 12) {
-                                    Image(systemName: "folder.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(.blue)
-                                        .frame(width: 32)
-                                    Text(item.name)
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.blue.opacity(0.14))
+                                            .frame(width: 48, height: 48)
+                                        Image(systemName: "folder.fill")
+                                            .font(.system(size: 20, weight: .semibold))
+                                            .foregroundStyle(.blue)
+                                    }
+                                    Text(item.displayTitle)
+                                        .font(.body)
                                         .lineLimit(1)
                                 }
                             }
@@ -145,9 +156,11 @@ struct DriveFolderView: View {
                                     ProgressView()
                                 } else {
                                     Text("Load More")
+                                        .font(.subheadline.weight(.semibold))
                                 }
                                 Spacer()
                             }
+                            .frame(minHeight: 36)
                         }
                         .disabled(isLoadingMore)
                     }
@@ -179,7 +192,7 @@ struct DriveFolderView: View {
                                     endPoint: .bottomTrailing
                                 )
                             )
-                            .frame(width: 44, height: 44)
+                            .frame(width: 48, height: 48)
 
                         if isCurrent && player.isLoading {
                             ProgressView()
@@ -206,8 +219,8 @@ struct DriveFolderView: View {
                             if let ext = item.inferredExtension?.uppercased() {
                                 Text(ext)
                                     .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
                                     .background(Color(.tertiarySystemFill), in: Capsule())
                             }
                             if let sizeText = item.formattedSize {
@@ -232,31 +245,38 @@ struct DriveFolderView: View {
             }
             .buttonStyle(.plain)
 
-            if let progress = downloadProgress {
-                ProgressView(value: progress)
-                    .progressViewStyle(.circular)
-                    .frame(width: 24, height: 24)
-            } else if isOffline {
-                Button {
-                    driveService.removeOfflineCopy(fileId: item.id)
-                } label: {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                        .font(.title3)
+            Group {
+                if let progress = downloadProgress, progress.isFinite {
+                    ProgressView(value: min(1.0, max(0.0, progress)))
+                        .progressViewStyle(.circular)
+                        .frame(width: 24, height: 24)
+                } else if isOffline {
+                    Button {
+                        driveService.removeOfflineCopy(fileId: item.id)
+                    } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(.green)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove offline download")
+                } else {
+                    Button {
+                        Task { await downloadOffline(item) }
+                    } label: {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Download for offline playback")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Remove offline download")
-            } else {
-                Button {
-                    Task { await downloadOffline(item) }
-                } label: {
-                    Image(systemName: "arrow.down.circle")
-                        .foregroundStyle(.secondary)
-                        .font(.title3)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Download for offline playback")
             }
+            .frame(width: 36, height: 36)
         }
         .contextMenu {
             Button {
@@ -293,6 +313,8 @@ struct DriveFolderView: View {
         do {
             let track = try await driveService.downloadForOffline(item: item)
             offlineNotice = "Saved \"\(track.title)\" for offline playback in your Library."
+        } catch is CancellationError {
+            return
         } catch {
             offlineNotice = "Download failed: \(error.localizedDescription)"
         }
@@ -316,11 +338,13 @@ struct DriveFolderView: View {
                 pageToken: reset ? nil : nextPageToken
             )
             if reset {
-                items = response.items
+                items = deduplicated(response.items)
             } else {
-                items.append(contentsOf: response.items)
+                items = deduplicated(items + response.items)
             }
             nextPageToken = response.nextPageToken
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -337,9 +361,16 @@ struct DriveFolderView: View {
 
         do {
             let response = try await driveService.searchAudioFiles(keyword: query)
-            searchResults = response.items
+            searchResults = deduplicated(response.items)
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func deduplicated(_ source: [DriveItem]) -> [DriveItem] {
+        var seen = Set<String>()
+        return source.filter { seen.insert($0.id).inserted }
     }
 }

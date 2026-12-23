@@ -82,8 +82,28 @@ final class LocalMusicLibraryService {
             let data = try Data(contentsOf: libraryIndexURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            let decoded = try decoder.decode([Track].self, from: data)
+            var decoded = try decoder.decode([Track].self, from: data)
+            var didRepairAny = false
+            for idx in decoded.indices {
+                let repaired = CJKTextDecoder.repairConsistentGroup([
+                    decoded[idx].title,
+                    decoded[idx].artist,
+                    decoded[idx].album
+                ])
+                let newTitle = repaired[0] ?? decoded[idx].title
+                let newArtist = repaired[1] ?? ""
+                let newAlbum = repaired[2] ?? ""
+                if newTitle != decoded[idx].title || newArtist != decoded[idx].artist || newAlbum != decoded[idx].album {
+                    decoded[idx].title = newTitle
+                    decoded[idx].artist = newArtist
+                    decoded[idx].album = newAlbum
+                    didRepairAny = true
+                }
+            }
             tracks = decoded.sorted { $0.dateAdded > $1.dateAdded }
+            if didRepairAny {
+                saveTracks()
+            }
         } catch {
             tracks = []
         }
@@ -132,7 +152,9 @@ final class LocalMusicLibraryService {
                 let fileSize = (attributes?[.size] as? NSNumber)?.int64Value
 
                 let metadata = await AudioMetadataExtractor.extract(from: destinationURL)
-                let fallbackTitle = url.deletingPathExtension().lastPathComponent
+                let fallbackTitle = CJKTextDecoder.repairMojibakeIfNeeded(
+                    url.deletingPathExtension().lastPathComponent
+                )
                 let artworkRelativePath = saveArtworkIfPresent(metadata.artworkData, trackID: trackID)
 
                 let track = Track(
@@ -210,11 +232,16 @@ final class LocalMusicLibraryService {
                 .jpegData(compressionQuality: 0.85)
             let artworkPath = saveArtworkIfPresent(artworkData, trackID: trackID)
 
+            let repairedFields = CJKTextDecoder.repairConsistentGroup([
+                item.title,
+                item.artist,
+                item.albumTitle
+            ])
             let track = Track(
                 id: trackID,
-                title: item.title ?? "Untitled Song",
-                artist: item.artist ?? "",
-                album: item.albumTitle ?? "",
+                title: repairedFields[0] ?? "Untitled Song",
+                artist: repairedFields[1] ?? "",
+                album: repairedFields[2] ?? "",
                 duration: item.playbackDuration,
                 source: .appleMusic,
                 assetURLString: assetURL.absoluteString,

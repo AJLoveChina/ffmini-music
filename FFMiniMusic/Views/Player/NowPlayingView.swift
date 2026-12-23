@@ -9,6 +9,10 @@ struct NowPlayingView: View {
     @State private var scrubTime: TimeInterval = 0
     @State private var isShowingQueue = false
 
+    private let secondaryControlSize: CGFloat = 44
+    private let skipControlSize: CGFloat = 48
+    private let playControlSize: CGFloat = 68
+
     private var displayedTime: TimeInterval {
         isScrubbing ? scrubTime : player.currentTime
     }
@@ -49,7 +53,7 @@ struct NowPlayingView: View {
                     .padding(.horizontal, 24)
 
                     if let error = player.errorMessage {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
                             Text(error)
@@ -60,10 +64,12 @@ struct NowPlayingView: View {
                             Button("Retry") {
                                 player.togglePlayPause()
                             }
-                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.small)
                         }
-                        .padding(10)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                         .padding(.horizontal, 24)
                     }
 
@@ -71,9 +77,13 @@ struct NowPlayingView: View {
 
                     transportControlsSection
 
-                    HStack {
+                    HStack(spacing: 12) {
                         AirPlayRoutePicker()
-                            .frame(width: 36, height: 36)
+                            .frame(width: secondaryControlSize, height: secondaryControlSize)
+                            .background(
+                                Color(.secondarySystemFill),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
 
                         Spacer()
 
@@ -81,9 +91,15 @@ struct NowPlayingView: View {
                             isShowingQueue = true
                         } label: {
                             Label("Up Next (\(player.queue.activeTracks.count))", systemImage: "list.bullet")
-                                .font(.subheadline.weight(.medium))
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: secondaryControlSize)
+                                .background(
+                                    Color(.secondarySystemFill),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 28)
 
@@ -98,9 +114,12 @@ struct NowPlayingView: View {
                         dismiss()
                     } label: {
                         Image(systemName: "chevron.down.circle.fill")
-                            .font(.title2)
+                            .font(.system(size: 24))
                             .foregroundStyle(.secondary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
                     }
+                    .accessibilityLabel("Dismiss Now Playing")
                 }
             }
             .sheet(isPresented: $isShowingQueue) {
@@ -112,8 +131,8 @@ struct NowPlayingView: View {
     private var scrubberSection: some View {
         VStack(spacing: 6) {
             if player.isLoading {
-                if let progress = player.loadingProgress {
-                    ProgressView(value: progress)
+                if let progress = player.loadingProgress, progress.isFinite {
+                    ProgressView(value: min(1.0, max(0.0, progress)))
                         .tint(.accentColor)
                     Text("Caching from Google Drive… \(Int((progress * 100).rounded()))%")
                         .font(.caption)
@@ -153,13 +172,21 @@ struct NowPlayingView: View {
     }
 
     private var transportControlsSection: some View {
-        HStack(spacing: 28) {
+        HStack(spacing: 16) {
             Button {
                 player.toggleShuffle()
             } label: {
                 Image(systemName: "shuffle")
-                    .font(.title3)
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(player.queue.isShuffleEnabled ? Color.accentColor : .secondary)
+                    .frame(width: secondaryControlSize, height: secondaryControlSize)
+                    .background(
+                        player.queue.isShuffleEnabled
+                            ? Color.accentColor.opacity(0.14)
+                            : Color.clear,
+                        in: Circle()
+                    )
+                    .contentShape(Circle())
             }
             .accessibilityLabel("Shuffle")
 
@@ -167,7 +194,9 @@ struct NowPlayingView: View {
                 player.previousTrack()
             } label: {
                 Image(systemName: "backward.fill")
-                    .font(.title)
+                    .font(.system(size: 26, weight: .semibold))
+                    .frame(width: skipControlSize, height: skipControlSize)
+                    .contentShape(Circle())
             }
             .accessibilityLabel("Previous Track")
 
@@ -177,13 +206,14 @@ struct NowPlayingView: View {
                 ZStack {
                     Circle()
                         .fill(Color.accentColor)
-                        .frame(width: 68, height: 68)
+                        .frame(width: playControlSize, height: playControlSize)
+                        .shadow(color: Color.accentColor.opacity(0.28), radius: 12, y: 6)
                     if player.isLoading {
                         ProgressView()
                             .tint(.white)
                     } else {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title)
+                            .font(.system(size: 28, weight: .bold))
                             .foregroundStyle(.white)
                             .offset(x: player.isPlaying ? 0 : 2)
                     }
@@ -195,7 +225,9 @@ struct NowPlayingView: View {
                 player.nextTrack()
             } label: {
                 Image(systemName: "forward.fill")
-                    .font(.title)
+                    .font(.system(size: 26, weight: .semibold))
+                    .frame(width: skipControlSize, height: skipControlSize)
+                    .contentShape(Circle())
             }
             .accessibilityLabel("Next Track")
 
@@ -203,8 +235,16 @@ struct NowPlayingView: View {
                 player.cycleRepeatMode()
             } label: {
                 Image(systemName: player.queue.repeatMode.systemImage)
-                    .font(.title3)
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(player.queue.repeatMode == .off ? .secondary : Color.accentColor)
+                    .frame(width: secondaryControlSize, height: secondaryControlSize)
+                    .background(
+                        player.queue.repeatMode != .off
+                            ? Color.accentColor.opacity(0.14)
+                            : Color.clear,
+                        in: Circle()
+                    )
+                    .contentShape(Circle())
             }
             .accessibilityLabel(player.queue.repeatMode.accessibilityLabel)
         }
@@ -219,7 +259,7 @@ private struct UpNextQueueSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                ForEach(Array(player.queue.activeTracks.enumerated()), id: \.element.id) { index, track in
+                ForEach(Array(player.queue.activeTracks.enumerated()), id: \.offset) { index, track in
                     Button {
                         player.playFromQueue(at: index)
                     } label: {

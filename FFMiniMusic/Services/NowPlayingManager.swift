@@ -100,7 +100,9 @@ final class NowPlayingManager {
         }
         guard let url = track.resolvedArtworkURL,
               let data = try? Data(contentsOf: url),
-              let image = UIImage(data: data) else {
+              let image = UIImage(data: data),
+              image.size.width > 0,
+              image.size.height > 0 else {
             return nil
         }
         let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
