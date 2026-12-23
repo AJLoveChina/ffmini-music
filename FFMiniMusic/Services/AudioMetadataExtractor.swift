@@ -25,7 +25,7 @@ enum CJKTextDecoder {
     )
     private static let shiftJISEncoding = String.Encoding(
         rawValue: CFStringConvertEncodingToNSStringEncoding(
-            CFStringEncoding(CFStringEncodings.DOSJapanese.rawValue)
+            CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)
         )
     )
     private static let eucKREncoding = String.Encoding(
