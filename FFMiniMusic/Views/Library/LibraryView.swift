@@ -5,6 +5,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
     case all = "All Music"
     case local = "Local Files"
     case appleMusic = "Apple Music"
+    case googleDrive = "Google Drive"
     case driveOffline = "Drive Offline"
 
     var id: String { rawValue }
@@ -14,20 +15,33 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
         case .all: return "music.note.list"
         case .local: return "folder.fill"
         case .appleMusic: return "music.note"
-        case .driveOffline: return "externaldrive.fill.badge.icloud"
+        case .googleDrive: return "icloud"
+        case .driveOffline: return "arrow.down.circle.fill"
         }
     }
 }
 
 struct LibraryView: View {
     @Environment(LocalMusicLibraryService.self) private var library
+    @Environment(GoogleDriveService.self) private var driveService
+    @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(AudioPlayerService.self) private var player
 
     @State private var selectedFilter: LibraryFilter = .all
     @State private var searchText = ""
     @State private var isShowingFileImporter = false
     @State private var isShowingAppleMusicPicker = false
+    @State private var isShowingDriveFolderPicker = false
+    @State private var alertTitle = "Import Notice"
     @State private var alertMessage: String?
+
+    private var allTracks: [Track] {
+        LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: driveService.driveAlbums,
+            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
+        )
+    }
 
     private var filteredTracks: [Track] {
         tracks(for: selectedFilter).filter { track in
@@ -46,20 +60,22 @@ struct LibraryView: View {
     private func tracks(for filter: LibraryFilter) -> [Track] {
         switch filter {
         case .all:
-            return library.tracks
+            return allTracks
         case .local:
-            return library.tracks.filter { $0.source == .localFile }
+            return allTracks.filter { $0.source == .localFile }
         case .appleMusic:
-            return library.tracks.filter { $0.source == .appleMusic }
+            return allTracks.filter { $0.source == .appleMusic }
+        case .googleDrive:
+            return allTracks.filter { $0.source == .googleDrive }
         case .driveOffline:
-            return library.tracks.filter { $0.source == .googleDrive }
+            return allTracks.filter { $0.source == .googleDrive && $0.hasLocalFileOnDisk }
         }
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                if library.tracks.isEmpty {
+                if allTracks.isEmpty {
                     emptyStateView
                 } else {
                     trackListView
@@ -87,6 +103,7 @@ struct LibraryView: View {
                         _ = await library.importFiles(from: urls)
                     }
                 case .failure(let error):
+                    alertTitle = "Import Notice"
                     alertMessage = error.localizedDescription
                 }
             }
@@ -97,7 +114,10 @@ struct LibraryView: View {
                     }
                 }
             }
-            .alert("Import Notice", isPresented: Binding(
+            .sheet(isPresented: $isShowingDriveFolderPicker) {
+                DriveFolderPickerSheet()
+            }
+            .alert(alertTitle, isPresented: Binding(
                 get: { alertMessage != nil },
                 set: { if !$0 { alertMessage = nil } }
             )) {
@@ -161,6 +181,14 @@ struct LibraryView: View {
             } label: {
                 Label("Scan Apple Music Library", systemImage: "arrow.triangle.2.circlepath")
             }
+
+            Divider()
+
+            Button {
+                isShowingDriveFolderPicker = true
+            } label: {
+                Label("Add Google Drive Album", systemImage: "externaldrive.fill.badge.icloud")
+            }
         } label: {
             Image(systemName: "plus.circle.fill")
                 .font(.system(size: 22, weight: .semibold))
@@ -175,7 +203,7 @@ struct LibraryView: View {
         ContentUnavailableView {
             Label("No Music Yet", systemImage: "music.note")
         } description: {
-            Text("Import audio files (MP3, M4A, FLAC, WAV) from the Files app, add songs from your Apple Music library, or download tracks offline from your Google Drive albums.")
+            Text("Import audio files (MP3, M4A, FLAC, WAV) from the Files app, add songs from your Apple Music library, or add a folder from Google Drive.")
         } actions: {
             VStack(spacing: 12) {
                 Button {
@@ -186,6 +214,17 @@ struct LibraryView: View {
                         .frame(width: 240, height: 28)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
+                .controlSize(.large)
+
+                Button {
+                    isShowingDriveFolderPicker = true
+                } label: {
+                    Label("Add Google Drive Album", systemImage: "externaldrive.fill.badge.icloud")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 240, height: 28)
+                }
+                .buttonStyle(.bordered)
                 .buttonBorderShape(.roundedRectangle(radius: 12))
                 .controlSize(.large)
 
@@ -251,43 +290,72 @@ struct LibraryView: View {
                 .listRowBackground(Color.clear)
             } else {
                 ForEach(filteredTracks) { track in
-                    Button {
-                        player.play(track: track, in: filteredTracks)
-                    } label: {
-                        TrackRowView(
-                            track: track,
-                            isCurrentTrack: player.currentTrack?.id == track.id,
-                            isPlaying: player.isPlaying,
-                            isLoading: player.isLoading && player.currentTrack?.id == track.id,
-                            onDelete: {
-                                library.removeTrack(track)
-                            }
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
-                    .listRowSeparatorTint(Color.primary.opacity(0.08))
-                    .alignmentGuide(.listRowSeparatorLeading) { _ in 76 }
-                    .listRowBackground(Color.clear)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            library.removeTrack(track)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
+                    libraryTrackRow(for: track)
                 }
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(Color(.systemBackground))
+        .refreshable {
+            await refreshDriveAlbums()
+        }
         .overlay {
             if library.isImporting {
                 ProgressView("Importing music...")
                     .padding(20)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func libraryTrackRow(for track: Track) -> some View {
+        let driveFileId = track.driveFileId
+        let isOfflineDrive = track.source == .googleDrive && track.hasLocalFileOnDisk
+        let isCloudOnlyDrive = track.source == .googleDrive && !track.hasLocalFileOnDisk
+        let isCached = driveFileId.map { driveService.isCached(fileId: $0) } ?? false
+        let downloadProgress = driveFileId.flatMap { driveService.activeDownloads[$0] }
+
+        Button {
+            player.play(track: track, in: filteredTracks)
+        } label: {
+            TrackRowView(
+                track: track,
+                isCurrentTrack: player.currentTrack?.id == track.id,
+                isPlaying: player.isPlaying,
+                isLoading: player.isLoading && player.currentTrack?.id == track.id,
+                isCached: isCached,
+                downloadProgress: downloadProgress,
+                onDownloadOffline: isCloudOnlyDrive ? {
+                    Task { await downloadOffline(track) }
+                } : nil,
+                deleteLabel: isOfflineDrive ? "Remove Offline Copy" : "Remove from Library",
+                onDelete: isCloudOnlyDrive ? nil : {
+                    removeTrackOrOfflineCopy(track)
+                }
+            )
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
+        .listRowSeparatorTint(Color.primary.opacity(0.08))
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 76 }
+        .listRowBackground(Color.clear)
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            if isCloudOnlyDrive {
+                Button {
+                    Task { await downloadOffline(track) }
+                } label: {
+                    Label("Download", systemImage: "arrow.down.circle")
+                }
+                .tint(.blue)
+            } else {
+                Button(role: .destructive) {
+                    removeTrackOrOfflineCopy(track)
+                } label: {
+                    Label(isOfflineDrive ? "Remove Offline" : "Delete", systemImage: "trash")
+                }
             }
         }
     }
@@ -391,6 +459,7 @@ struct LibraryView: View {
         if status == .authorized {
             isShowingAppleMusicPicker = true
         } else {
+            alertTitle = "Import Notice"
             alertMessage = LocalMusicLibraryService.LibraryError.appleMusicPermissionDenied.localizedDescription
         }
     }
@@ -399,7 +468,55 @@ struct LibraryView: View {
         do {
             _ = try await library.scanAppleMusicLibrary()
         } catch {
+            alertTitle = "Import Notice"
             alertMessage = error.localizedDescription
+        }
+    }
+
+    private func removeTrackOrOfflineCopy(_ track: Track) {
+        if track.source == .googleDrive, let fileId = track.driveFileId {
+            driveService.removeOfflineCopy(fileId: fileId)
+        } else {
+            library.removeTrack(track)
+        }
+    }
+
+    private func downloadOffline(_ track: Track) async {
+        guard let fileId = track.driveFileId else { return }
+        let matched = driveService.driveItem(forFileID: fileId)
+        let item = matched?.item ?? DriveItem(
+            id: fileId,
+            name: track.fileExtension.map { "\(track.title).\($0)" } ?? track.title,
+            mimeType: track.mimeType ?? "audio/mpeg",
+            size: track.fileSize,
+            modifiedTime: track.dateAdded,
+            fileExtension: track.fileExtension
+        )
+        let albumName = matched?.albumName ?? track.album
+
+        do {
+            let saved = try await driveService.downloadForOffline(item: item, albumName: albumName)
+            alertTitle = "Saved Offline"
+            alertMessage = "Saved \"\(saved.title)\" for offline playback."
+        } catch is CancellationError {
+            return
+        } catch {
+            alertTitle = "Download Failed"
+            alertMessage = error.localizedDescription
+        }
+    }
+
+    private func refreshDriveAlbums() async {
+        guard googleAuth.isSignedIn && googleAuth.hasDriveScope else { return }
+        for album in driveService.driveAlbums {
+            do {
+                _ = try await driveService.refreshDriveAlbum(id: album.id)
+            } catch is CancellationError {
+                return
+            } catch {
+                alertTitle = "Refresh Failed"
+                alertMessage = "Couldn't refresh \"\(album.name)\": \(error.localizedDescription)"
+            }
         }
     }
 }

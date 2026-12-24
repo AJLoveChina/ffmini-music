@@ -43,6 +43,7 @@ final class AudioPlayerService {
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var loadTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
     private var wasPlayingBeforeInterruption = false
 
     init(
@@ -166,6 +167,8 @@ final class AudioPlayerService {
 
     private func startCurrentTrack() {
         loadTask?.cancel()
+        loadGeneration &+= 1
+        let generation = loadGeneration
         player.pause()
         currentTime = 0
 
@@ -183,8 +186,9 @@ final class AudioPlayerService {
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let playableURL = try await self.resolveURL(for: track)
+                let playableURL = try await self.resolveURL(for: track, generation: generation)
                 try Task.checkCancellation()
+                guard self.loadGeneration == generation, self.currentTrack?.id == track.id else { return }
 
                 self.activateAudioSession()
                 let item = AVPlayerItem(url: playableURL)
@@ -192,19 +196,22 @@ final class AudioPlayerService {
                 self.player.replaceCurrentItem(with: item)
                 self.player.play()
                 self.status = .playing
+                self.syncNowPlaying()
 
                 await self.enrichMetadataIfNeeded(track: track, fileURL: playableURL)
+                guard !Task.isCancelled, self.loadGeneration == generation else { return }
                 self.syncNowPlaying()
             } catch is CancellationError {
                 // Superseded by a newer track selection.
             } catch {
+                guard !Task.isCancelled, self.loadGeneration == generation else { return }
                 self.status = .failed(error.localizedDescription)
                 self.syncNowPlaying()
             }
         }
     }
 
-    private func resolveURL(for track: Track) async throws -> URL {
+    private func resolveURL(for track: Track, generation: UInt64) async throws -> URL {
         switch track.source {
         case .localFile:
             guard let url = track.resolvedLocalURL,
@@ -229,11 +236,20 @@ final class AudioPlayerService {
             }
             return try await driveResolver.resolvePlayableURL(for: track) { [weak self] progress in
                 Task { @MainActor [weak self] in
-                    guard let self, self.currentTrack?.id == track.id else { return }
-                    self.status = .loading(progress: progress)
+                    self?.updateLoadingProgress(progress, forTrackID: track.id, generation: generation)
                 }
             }
         }
+    }
+
+    private func updateLoadingProgress(_ progress: Double, forTrackID trackID: String, generation: UInt64) {
+        guard loadGeneration == generation,
+              currentTrack?.id == trackID,
+              status.isLoading else {
+            return
+        }
+        let clamped = progress.isFinite ? min(1.0, max(0.0, progress)) : nil
+        status = .loading(progress: clamped)
     }
 
     private func enrichMetadataIfNeeded(track: Track, fileURL: URL) async {

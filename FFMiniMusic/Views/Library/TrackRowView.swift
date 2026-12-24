@@ -75,6 +75,10 @@ struct TrackRowView: View {
     let isCurrentTrack: Bool
     let isPlaying: Bool
     let isLoading: Bool
+    var isCached: Bool = false
+    var downloadProgress: Double? = nil
+    var onDownloadOffline: (() -> Void)? = nil
+    var deleteLabel: String = "Remove from Library"
     var onDelete: (() -> Void)? = nil
 
     var body: some View {
@@ -136,13 +140,27 @@ struct TrackRowView: View {
                         Text(track.formattedDuration)
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(isCurrentTrack ? Color.accentColor : .secondary)
+                    } else if track.source == .googleDrive, let sizeText = track.formattedFileSize {
+                        Text(sizeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
 
                     HStack(spacing: 4) {
-                        if track.source == .googleDrive && track.hasLocalFileOnDisk {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
+                        if track.source == .googleDrive {
+                            if track.hasLocalFileOnDisk {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            } else if isCached {
+                                Image(systemName: "bolt.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.blue)
+                            } else {
+                                Image(systemName: "icloud")
+                                    .font(.caption2)
+                                    .foregroundStyle(.blue.opacity(0.85))
+                            }
                         } else {
                             Image(systemName: track.source.systemImage)
                                 .font(.caption2)
@@ -151,12 +169,25 @@ struct TrackRowView: View {
                     }
                 }
 
-                if let onDelete {
+                if let progress = downloadProgress, progress.isFinite {
+                    ProgressView(value: min(1.0, max(0.0, progress)))
+                        .progressViewStyle(.circular)
+                        .frame(width: 24, height: 24)
+                } else if onDownloadOffline != nil || onDelete != nil {
                     Menu {
-                        Button(role: .destructive) {
-                            onDelete()
-                        } label: {
-                            Label("Remove from Library", systemImage: "trash")
+                        if let onDownloadOffline {
+                            Button {
+                                onDownloadOffline()
+                            } label: {
+                                Label("Download for Offline", systemImage: "arrow.down.circle")
+                            }
+                        }
+                        if let onDelete {
+                            Button(role: .destructive) {
+                                onDelete()
+                            } label: {
+                                Label(deleteLabel, systemImage: "trash")
+                            }
                         }
                     } label: {
                         Image(systemName: "ellipsis")

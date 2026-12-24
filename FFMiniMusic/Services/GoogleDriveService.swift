@@ -112,6 +112,7 @@ private struct DriveAPIErrorEnvelope: Decodable {
 private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var observation: NSKeyValueObservation?
+    private var isInvalidated = false
     private let expectedSize: Int64?
     private let onProgress: @Sendable (Double) -> Void
 
@@ -123,7 +124,8 @@ private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, 
     func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
         let expected = expectedSize
         let callback = onProgress
-        let obs = task.observe(\.countOfBytesReceived, options: [.new]) { task, _ in
+        let obs = task.observe(\.countOfBytesReceived, options: [.new]) { [weak self] task, _ in
+            guard let self, !self.hasBeenInvalidated() else { return }
             let received = task.countOfBytesReceived
             let denominator = task.countOfBytesExpectedToReceive > 0
                 ? task.countOfBytesExpectedToReceive
@@ -133,15 +135,28 @@ private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, 
             callback(fraction)
         }
         lock.lock()
+        if isInvalidated {
+            lock.unlock()
+            obs.invalidate()
+            return
+        }
         observation = obs
         lock.unlock()
     }
 
+    private func hasBeenInvalidated() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isInvalidated
+    }
+
     func invalidate() {
         lock.lock()
-        observation?.invalidate()
+        isInvalidated = true
+        let obs = observation
         observation = nil
         lock.unlock()
+        obs?.invalidate()
     }
 
     deinit {
@@ -160,6 +175,7 @@ final class GoogleDriveService: DriveAudioResolving {
     private(set) var driveAlbums: [DriveAlbum] = []
     private(set) var refreshingAlbumIDs: Set<String> = []
 
+    private var activeDownloadTokens: [String: UUID] = [:]
     private var currentUser: GIDGoogleUser?
     private let session: URLSession
     private let fileManager = FileManager.default
@@ -268,6 +284,15 @@ final class GoogleDriveService: DriveAudioResolving {
 
     func isRefreshingAlbum(id: String) -> Bool {
         refreshingAlbumIDs.contains(id)
+    }
+
+    func driveItem(forFileID fileId: String) -> (item: DriveItem, albumName: String)? {
+        for album in driveAlbums {
+            if let item = album.items.first(where: { $0.id == fileId }) {
+                return (item, album.name)
+            }
+        }
+        return nil
     }
 
     @discardableResult
@@ -545,15 +570,21 @@ final class GoogleDriveService: DriveAudioResolving {
             throw DriveError.invalidRequestURL
         }
 
+        let downloadToken = UUID()
+        activeDownloadTokens[fileId] = downloadToken
         activeDownloads[fileId] = 0.0
         defer {
-            activeDownloads.removeValue(forKey: fileId)
+            if activeDownloadTokens[fileId] == downloadToken {
+                activeDownloadTokens.removeValue(forKey: fileId)
+                activeDownloads.removeValue(forKey: fileId)
+            }
         }
 
         let reportProgress: @Sendable (Double) -> Void = { [weak self] fraction in
             progress(fraction)
             Task { @MainActor [weak self] in
-                self?.activeDownloads[fileId] = fraction
+                guard let self, self.activeDownloadTokens[fileId] == downloadToken else { return }
+                self.activeDownloads[fileId] = fraction
             }
         }
 
@@ -575,7 +606,6 @@ final class GoogleDriveService: DriveAudioResolving {
             try fileManager.removeItem(at: destinationURL)
         }
         try fileManager.moveItem(at: tempFileURL, to: destinationURL)
-        progress(1.0)
     }
 
     // MARK: - Authorized HTTP Helpers

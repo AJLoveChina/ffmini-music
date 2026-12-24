@@ -4,38 +4,65 @@ struct DriveFolderPickerSheet: View {
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedAlbumCount = 0
+    @State private var lastSelectionMessage: String?
+
+    private var closeButtonTitle: String {
+        selectedAlbumCount > 0 ? "Done" : "Close"
+    }
+
     var body: some View {
         NavigationStack {
             Group {
                 if googleAuth.isSignedIn && googleAuth.hasDriveScope {
-                    DriveFolderPickerView(folder: .root) {
-                        dismiss()
-                    }
+                    DriveFolderPickerView(
+                        folder: .root,
+                        closeButtonTitle: closeButtonTitle,
+                        lastSelectionMessage: $lastSelectionMessage,
+                        onAlbumSelected: handleAlbumSelected,
+                        onClose: { dismiss() }
+                    )
                 } else {
                     GoogleSignInPromptView()
                         .navigationTitle("Google Drive")
                         .navigationBarTitleDisplayMode(.inline)
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Close") {
+                                    dismiss()
+                                }
+                            }
+                        }
                 }
             }
             .navigationDestination(for: DriveFolderCrumb.self) { crumb in
-                DriveFolderPickerView(folder: crumb) {
-                    dismiss()
-                }
+                DriveFolderPickerView(
+                    folder: crumb,
+                    closeButtonTitle: closeButtonTitle,
+                    lastSelectionMessage: $lastSelectionMessage,
+                    onAlbumSelected: handleAlbumSelected,
+                    onClose: { dismiss() }
+                )
             }
+        }
+    }
+
+    private func handleAlbumSelected(_ album: DriveAlbum, wasAlreadyAdded: Bool) {
+        selectedAlbumCount += 1
+        let verb = wasAlreadyAdded ? "Updated" : "Added"
+        let songLabel = album.trackCount == 1 ? "song" : "songs"
+        withAnimation(.snappy) {
+            lastSelectionMessage = "\(verb) \"\(album.name)\" (\(album.trackCount) \(songLabel))"
         }
     }
 }
 
 struct DriveFolderPickerView: View {
     let folder: DriveFolderCrumb
-    let onAlbumAdded: () -> Void
+    let closeButtonTitle: String
+    @Binding var lastSelectionMessage: String?
+    let onAlbumSelected: (DriveAlbum, Bool) -> Void
+    let onClose: () -> Void
 
     @Environment(GoogleDriveService.self) private var driveService
 
@@ -43,11 +70,20 @@ struct DriveFolderPickerView: View {
     @State private var nextPageToken: String?
     @State private var isLoading = false
     @State private var isLoadingMore = false
-    @State private var isSelectingAlbum = false
-    @State private var errorMessage: String?
+    @State private var selectingFolderID: String?
+    @State private var loadErrorMessage: String?
+    @State private var selectionErrorMessage: String?
+
+    private var isSelectingAlbum: Bool {
+        selectingFolderID != nil
+    }
 
     private var alreadyAddedIDs: Set<String> {
         Set(driveService.driveAlbums.map(\.id))
+    }
+
+    private var isCurrentFolderAdded: Bool {
+        alreadyAddedIDs.contains(folder.id)
     }
 
     var body: some View {
@@ -55,11 +91,11 @@ struct DriveFolderPickerView: View {
             if isLoading && folders.isEmpty {
                 ProgressView("Loading folders...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let errorMessage, folders.isEmpty {
+            } else if let loadErrorMessage, folders.isEmpty {
                 ContentUnavailableView {
                     Label("Couldn't Load Folders", systemImage: "exclamationmark.icloud")
                 } description: {
-                    Text(errorMessage)
+                    Text(loadErrorMessage)
                 } actions: {
                     Button("Try Again") {
                         Task { await loadFolders(reset: true) }
@@ -81,6 +117,8 @@ struct DriveFolderPickerView: View {
                     Section {
                         ForEach(folders) { item in
                             let isAdded = alreadyAddedIDs.contains(item.id)
+                            let isSelectingThisRow = selectingFolderID == item.id
+
                             HStack(spacing: 12) {
                                 NavigationLink(value: DriveFolderCrumb(id: item.id, name: item.displayTitle)) {
                                     HStack(spacing: 12) {
@@ -109,24 +147,32 @@ struct DriveFolderPickerView: View {
                                         )
                                     }
                                 } label: {
-                                    Text(isAdded ? "Update" : "Select")
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            isAdded
-                                                ? Color.green.opacity(0.14)
-                                                : Color.accentColor.opacity(0.14),
-                                            in: Capsule()
-                                        )
-                                        .foregroundStyle(isAdded ? .green : Color.accentColor)
+                                    Group {
+                                        if isSelectingThisRow {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .frame(minWidth: 44)
+                                        } else {
+                                            Text(isAdded ? "Update" : "Select")
+                                        }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        isAdded
+                                            ? Color.green.opacity(0.14)
+                                            : Color.accentColor.opacity(0.14),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(isAdded ? .green : Color.accentColor)
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(isSelectingAlbum)
                             }
                         }
                     } header: {
-                        Text("Tap a folder to browse inside, or tap Select to add it as an album.")
+                        Text("Tap a folder to browse inside, or tap Select to add one or more folders as albums.")
                             .textCase(nil)
                     }
 
@@ -154,6 +200,47 @@ struct DriveFolderPickerView: View {
         }
         .navigationTitle(folder.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button(closeButtonTitle) {
+                    onClose()
+                }
+                .fontWeight(closeButtonTitle == "Done" ? .semibold : .regular)
+            }
+        }
+        .safeAreaInset(edge: .top) {
+            if let message = lastSelectionMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(message)
+                        .font(.footnote.weight(.medium))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        withAnimation(.snappy) {
+                            lastSelectionMessage = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss confirmation")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
         .safeAreaInset(edge: .bottom) {
             if folder.id != DriveFolderCrumb.root.id {
                 VStack(spacing: 0) {
@@ -161,10 +248,15 @@ struct DriveFolderPickerView: View {
                     Button {
                         Task { await selectFolderAsAlbum(folder) }
                     } label: {
-                        Label("Select \"\(folder.name)\" as Album", systemImage: "checkmark.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
+                        Label(
+                            isCurrentFolderAdded
+                                ? "Update \"\(folder.name)\" Album"
+                                : "Select \"\(folder.name)\" as Album",
+                            systemImage: "checkmark.circle.fill"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(isSelectingAlbum)
@@ -191,19 +283,19 @@ struct DriveFolderPickerView: View {
             await loadFolders(reset: true)
         }
         .alert("Couldn't Add Album", isPresented: Binding(
-            get: { errorMessage != nil && !folders.isEmpty },
-            set: { if !$0 { errorMessage = nil } }
+            get: { selectionErrorMessage != nil },
+            set: { if !$0 { selectionErrorMessage = nil } }
         )) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text(errorMessage ?? "")
+            Text(selectionErrorMessage ?? "")
         }
     }
 
     private func loadFolders(reset: Bool) async {
         if reset {
             isLoading = true
-            errorMessage = nil
+            loadErrorMessage = nil
         } else {
             isLoadingMore = true
         }
@@ -224,19 +316,20 @@ struct DriveFolderPickerView: View {
             }
             nextPageToken = response.nextPageToken
         } catch {
-            errorMessage = error.localizedDescription
+            loadErrorMessage = error.localizedDescription
         }
     }
 
     private func selectFolderAsAlbum(_ target: DriveFolderCrumb) async {
-        isSelectingAlbum = true
-        defer { isSelectingAlbum = false }
+        let wasAlreadyAdded = alreadyAddedIDs.contains(target.id)
+        selectingFolderID = target.id
+        defer { selectingFolderID = nil }
 
         do {
-            _ = try await driveService.addDriveAlbum(folder: target)
-            onAlbumAdded()
+            let album = try await driveService.addDriveAlbum(folder: target)
+            onAlbumSelected(album, wasAlreadyAdded)
         } catch {
-            errorMessage = error.localizedDescription
+            selectionErrorMessage = error.localizedDescription
         }
     }
 }

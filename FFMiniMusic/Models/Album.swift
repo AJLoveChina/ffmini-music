@@ -105,8 +105,56 @@ struct DriveAlbum: Identifiable, Codable, Hashable, Sendable {
         items.map { item in
             item.toTrack(
                 albumName: name,
-                offlineRelativePath: offlinePathProvider(item.id)
+                offlineRelativePath: offlinePathProvider(item.id),
+                dateAdded: item.modifiedTime ?? dateAdded
             )
         }
+    }
+}
+
+enum LibraryTrackCatalog {
+    /// Combines persisted local/offline library tracks with all tracks from added Google Drive albums,
+    /// including cloud-only tracks that have not been downloaded yet.
+    /// When a Google Drive track has already been downloaded offline into `localTracks`, the richer
+    /// offline entry (with extracted metadata, duration, and artwork) is kept and deduplicated by ID.
+    static func combinedTracks(
+        localTracks: [Track],
+        driveAlbums: [DriveAlbum],
+        offlinePathProvider: (String) -> String?
+    ) -> [Track] {
+        var albumNameByTrackID: [String: String] = [:]
+        for album in driveAlbums {
+            for item in album.items {
+                let trackID = "gdrive-\(item.id)"
+                if albumNameByTrackID[trackID] == nil {
+                    albumNameByTrackID[trackID] = album.name
+                }
+            }
+        }
+
+        var result: [Track] = []
+        result.reserveCapacity(localTracks.count + driveAlbums.reduce(0) { $0 + $1.items.count })
+        var seenIDs = Set<String>()
+
+        for var track in localTracks {
+            if track.source == .googleDrive,
+               track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let fallbackAlbum = albumNameByTrackID[track.id] {
+                track.album = fallbackAlbum
+            }
+            if seenIDs.insert(track.id).inserted {
+                result.append(track)
+            }
+        }
+
+        for album in driveAlbums {
+            for track in album.toTracks(offlinePathProvider: offlinePathProvider) {
+                if seenIDs.insert(track.id).inserted {
+                    result.append(track)
+                }
+            }
+        }
+
+        return result
     }
 }

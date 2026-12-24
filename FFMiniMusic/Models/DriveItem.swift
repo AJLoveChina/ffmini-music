@@ -54,7 +54,11 @@ struct DriveItem: Identifiable, Codable, Hashable, Sendable {
         return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 
-    func toTrack(albumName: String = "", offlineRelativePath: String? = nil) -> Track {
+    func toTrack(
+        albumName: String = "",
+        offlineRelativePath: String? = nil,
+        dateAdded: Date = Date()
+    ) -> Track {
         Track(
             id: "gdrive-\(id)",
             title: displayTitle,
@@ -66,7 +70,8 @@ struct DriveItem: Identifiable, Codable, Hashable, Sendable {
             driveFileId: id,
             mimeType: mimeType,
             fileExtension: inferredExtension,
-            fileSize: size
+            fileSize: size,
+            dateAdded: dateAdded
         )
     }
 }

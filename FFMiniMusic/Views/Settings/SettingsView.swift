@@ -16,6 +16,14 @@ struct SettingsView: View {
         return "\(shortVersion) (\(build))"
     }
 
+    private var totalLibraryTrackCount: Int {
+        LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: driveService.driveAlbums,
+            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
+        ).count
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -89,7 +97,7 @@ struct SettingsView: View {
                 }
 
                 Section("Storage & Offline Cache") {
-                    LabeledContent("Library Tracks", value: "\(library.tracks.count)")
+                    LabeledContent("Library Tracks", value: "\(totalLibraryTrackCount)")
                     LabeledContent("Google Drive Albums", value: "\(driveService.driveAlbums.count)")
                     LabeledContent("Offline Drive Downloads", value: formatBytes(offlineSize))
                     LabeledContent("Drive Playback Cache", value: formatBytes(cacheSize))

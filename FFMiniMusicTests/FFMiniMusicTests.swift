@@ -397,5 +397,211 @@ final class FFMiniMusicTests: XCTestCase {
         let afterRemove = GoogleDriveService(cacheDirectory: tempDir.appendingPathComponent("cache"), documentsDirectory: tempDir)
         XCTAssertTrue(afterRemove.driveAlbums.isEmpty)
     }
+
+    // MARK: - AudioPlayerService Google Drive Loading State Tests
+
+    @MainActor
+    func testGoogleDrivePlaybackDoesNotStayLoadingAfterTrailingProgressCallback() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-drive-play-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let audioURL = tempDir.appendingPathComponent("cloud-song.mp3")
+        try Data([0x49, 0x44, 0x33, 0x03, 0x00]).write(to: audioURL)
+
+        let resolver = MockDriveAudioResolver { _, progress in
+            progress(0.5)
+            // Simulate a trailing 100% progress callback fired immediately before returning
+            // as well as a late background KVO callback arriving after playback begins.
+            progress(1.0)
+            Task.detached {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                progress(0.95)
+            }
+            return audioURL
+        }
+
+        let player = AudioPlayerService(driveResolver: resolver)
+        defer { player.pause() }
+
+        let track = Track(
+            id: "gdrive-file-1",
+            title: "Cloud Song",
+            source: .googleDrive,
+            driveFileId: "file-1",
+            fileExtension: "mp3"
+        )
+
+        player.play(track: track, in: [track])
+
+        // Allow loadTask and any queued progress tasks (including the delayed one) to drain.
+        for _ in 0..<40 where !player.isPlaying {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        await Task.yield()
+
+        XCTAssertEqual(player.status, .playing)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertFalse(player.isLoading)
+        XCTAssertNil(player.loadingProgress)
+
+        // Confirm play/pause button works instead of being stuck in .loading.
+        player.togglePlayPause()
+        XCTAssertEqual(player.status, .paused)
+        XCTAssertFalse(player.isLoading)
+    }
+
+    @MainActor
+    func testSwitchingDriveTracksIgnoresStaleProgressAndCancellationError() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-drive-switch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let audioURL2 = tempDir.appendingPathComponent("cloud-song-2.mp3")
+        try Data([0x49, 0x44, 0x33, 0x03, 0x00]).write(to: audioURL2)
+
+        let resolver = MockDriveAudioResolver { track, progress in
+            if track.driveFileId == "file-1" {
+                progress(0.3)
+                try? await Task.sleep(nanoseconds: 40_000_000)
+                progress(0.6)
+                throw URLError(.cancelled)
+            }
+            progress(1.0)
+            return audioURL2
+        }
+
+        let player = AudioPlayerService(driveResolver: resolver)
+        defer { player.pause() }
+
+        let track1 = Track(
+            id: "gdrive-file-1",
+            title: "Cloud Song 1",
+            source: .googleDrive,
+            driveFileId: "file-1",
+            fileExtension: "mp3"
+        )
+        let track2 = Track(
+            id: "gdrive-file-2",
+            title: "Cloud Song 2",
+            source: .googleDrive,
+            driveFileId: "file-2",
+            fileExtension: "mp3"
+        )
+
+        player.play(track: track1, in: [track1, track2])
+        await Task.yield()
+        player.play(track: track2, in: [track1, track2])
+
+        for _ in 0..<40 where !player.isPlaying {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        await Task.yield()
+
+        XCTAssertEqual(player.currentTrack?.id, track2.id)
+        XCTAssertEqual(player.status, .playing)
+        XCTAssertFalse(player.isLoading)
+        XCTAssertNil(player.errorMessage)
+    }
+
+    // MARK: - Unified Library Track Catalog Tests
+
+    func testLibraryTrackCatalogCombinesLocalAndUndownloadedDriveTracksWithoutDuplicates() {
+        let localTrack = Track(
+            id: "local-1",
+            title: "Phone Song",
+            artist: "Local Artist",
+            album: "Phone Album",
+            duration: 210,
+            source: .localFile,
+            localRelativePath: "LocalMusic/local-1.mp3"
+        )
+        let offlineDriveTrack = Track(
+            id: "gdrive-file-1",
+            title: "Downloaded Cloud Song",
+            artist: "Tagged Artist",
+            album: "",
+            duration: 185,
+            source: .googleDrive,
+            localRelativePath: "DriveOffline/file-1.mp3",
+            driveFileId: "file-1",
+            fileExtension: "mp3"
+        )
+
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let driveItemDownloaded = DriveItem(
+            id: "file-1",
+            name: "01 Downloaded Cloud Song.mp3",
+            mimeType: "audio/mpeg",
+            size: 5_000_000,
+            modifiedTime: fixedDate,
+            fileExtension: "mp3"
+        )
+        let driveItemCloudOnly = DriveItem(
+            id: "file-2",
+            name: "02 Stream Only Song.flac",
+            mimeType: "audio/flac",
+            size: 28_000_000,
+            modifiedTime: fixedDate,
+            fileExtension: "flac"
+        )
+
+        let album1 = DriveAlbum(
+            id: "folder-1",
+            name: "Cloud Favorites",
+            items: [driveItemDownloaded, driveItemCloudOnly],
+            dateAdded: fixedDate,
+            lastRefreshed: fixedDate
+        )
+        let album2 = DriveAlbum(
+            id: "folder-2",
+            name: "Duplicate Folder",
+            items: [driveItemCloudOnly],
+            dateAdded: fixedDate,
+            lastRefreshed: fixedDate
+        )
+
+        let combined = LibraryTrackCatalog.combinedTracks(
+            localTracks: [localTrack, offlineDriveTrack],
+            driveAlbums: [album1, album2],
+            offlinePathProvider: { $0 == "file-1" ? "DriveOffline/file-1.mp3" : nil }
+        )
+
+        XCTAssertEqual(combined.count, 3)
+        XCTAssertEqual(combined.map(\.id), ["local-1", "gdrive-file-1", "gdrive-file-2"])
+
+        // Offline Drive track preserves extracted metadata and inherits album name when empty.
+        XCTAssertEqual(combined[1].artist, "Tagged Artist")
+        XCTAssertEqual(combined[1].duration, 185)
+        XCTAssertEqual(combined[1].album, "Cloud Favorites")
+        XCTAssertEqual(combined[1].localRelativePath, "DriveOffline/file-1.mp3")
+
+        // Undownloaded cloud Drive track is listed with its Drive album name and nil local path.
+        XCTAssertEqual(combined[2].title, "02 Stream Only Song")
+        XCTAssertEqual(combined[2].album, "Cloud Favorites")
+        XCTAssertEqual(combined[2].source, .googleDrive)
+        XCTAssertEqual(combined[2].driveFileId, "file-2")
+        XCTAssertNil(combined[2].localRelativePath)
+        XCTAssertEqual(combined[2].dateAdded, fixedDate)
+    }
 }
 
+private final class MockDriveAudioResolver: DriveAudioResolving {
+    private let handler: @MainActor (Track, @escaping @Sendable (Double) -> Void) async throws -> URL
+
+    init(handler: @escaping @MainActor (Track, @escaping @Sendable (Double) -> Void) async throws -> URL) {
+        self.handler = handler
+    }
+
+    @MainActor
+    func resolvePlayableURL(
+        for track: Track,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        try await handler(track, progress)
+    }
+}
