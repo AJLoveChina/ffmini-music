@@ -8,6 +8,7 @@ struct SettingsView: View {
     @State private var cacheSize: Int64 = 0
     @State private var offlineSize: Int64 = 0
     @State private var showClearCacheConfirmation = false
+    @State private var showRevokeConfirmation = false
 
     private var appVersionText: String {
         let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -62,6 +63,13 @@ struct SettingsView: View {
                             Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
                         }
                         .disabled(googleAuth.isBusy)
+
+                        Button(role: .destructive) {
+                            showRevokeConfirmation = true
+                        } label: {
+                            Label("Disconnect & Revoke Drive Access", systemImage: "hand.raised.slash")
+                        }
+                        .disabled(googleAuth.isBusy)
                     } else {
                         LabeledContent("Status", value: "Not signed in")
 
@@ -82,6 +90,7 @@ struct SettingsView: View {
 
                 Section("Storage & Offline Cache") {
                     LabeledContent("Library Tracks", value: "\(library.tracks.count)")
+                    LabeledContent("Google Drive Albums", value: "\(driveService.driveAlbums.count)")
                     LabeledContent("Offline Drive Downloads", value: formatBytes(offlineSize))
                     LabeledContent("Drive Playback Cache", value: formatBytes(cacheSize))
 
@@ -93,8 +102,9 @@ struct SettingsView: View {
                     .disabled(cacheSize == 0)
                 }
 
-                Section("OAuth Configuration") {
+                Section("OAuth & Privacy") {
                     LabeledContent("Auth Mode", value: "Client-side PKCE (No backend)")
+                    LabeledContent("Drive Access", value: "Read-only (Folders & Audio)")
                     LabeledContent("Google Client ID") {
                         Text(googleAuth.isConfigured ? "Configured" : "Placeholder")
                             .foregroundStyle(googleAuth.isConfigured ? .green : .orange)
@@ -121,6 +131,18 @@ struct SettingsView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("This removes temporary cached audio files from Google Drive. Your local files and explicitly downloaded offline tracks are kept.")
+            }
+            .confirmationDialog(
+                "Disconnect & Revoke Google Access?",
+                isPresented: $showRevokeConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Disconnect & Revoke", role: .destructive) {
+                    Task { await googleAuth.disconnect() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This signs you out and revokes FFMini Music's Google Drive permission token on Google's servers.")
             }
             .withMiniPlayer()
         }

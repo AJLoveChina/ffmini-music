@@ -74,6 +74,20 @@ final class AudioPlayerService {
         startCurrentTrack()
     }
 
+    func playAll(_ tracks: [Track], shuffled: Bool = false) {
+        guard !tracks.isEmpty else { return }
+        if shuffled {
+            if !queue.isShuffleEnabled {
+                queue.isShuffleEnabled = true
+            }
+            queue.setQueue(tracks, startingAt: nil)
+        } else {
+            queue.isShuffleEnabled = false
+            queue.setQueue(tracks, startingAt: tracks.first?.id)
+        }
+        startCurrentTrack()
+    }
+
     func playFromQueue(at index: Int) {
         guard queue.selectTrack(at: index) != nil else { return }
         startCurrentTrack()

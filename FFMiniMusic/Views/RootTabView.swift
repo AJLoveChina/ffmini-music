@@ -12,9 +12,9 @@ struct RootTabView: View {
                     Label("Library", systemImage: "music.note.list")
                 }
 
-            GoogleDriveTabView()
+            AlbumsTabView()
                 .tabItem {
-                    Label("Google Drive", systemImage: "externaldrive.fill.badge.icloud")
+                    Label("Albums", systemImage: "square.stack.fill")
                 }
 
             SettingsView()

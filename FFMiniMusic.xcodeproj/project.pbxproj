@@ -32,6 +32,11 @@
 		100000230000000000000001 /* GoogleSignIn in Frameworks */ = {isa = PBXBuildFile; productRef = 800000010000000000000001 /* GoogleSignIn */; };
 		100000240000000000000001 /* GoogleAPIClientForREST_Drive in Frameworks */ = {isa = PBXBuildFile; productRef = 800000020000000000000001 /* GoogleAPIClientForREST_Drive */; };
 		100000250000000000000001 /* FFMiniMusicTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000250000000000000001 /* FFMiniMusicTests.swift */; };
+		100000260000000000000001 /* Album.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000270000000000000001 /* Album.swift */; };
+		100000270000000000000001 /* AlbumsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000280000000000000001 /* AlbumsTabView.swift */; };
+		100000280000000000000001 /* LocalAlbumDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000290000000000000001 /* LocalAlbumDetailView.swift */; };
+		100000290000000000000001 /* DriveAlbumDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000300000000000000001 /* DriveAlbumDetailView.swift */; };
+		100000300000000000000001 /* DriveFolderPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000310000000000000001 /* DriveFolderPickerView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -71,6 +76,11 @@
 		200000240000000000000001 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
 		200000250000000000000001 /* FFMiniMusicTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FFMiniMusicTests.swift; sourceTree = "<group>"; };
 		200000260000000000000001 /* Secrets.xcconfig.template */ = {isa = PBXFileReference; lastKnownFileType = text; path = Secrets.xcconfig.template; sourceTree = "<group>"; };
+		200000270000000000000001 /* Album.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Album.swift; sourceTree = "<group>"; };
+		200000280000000000000001 /* AlbumsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumsTabView.swift; sourceTree = "<group>"; };
+		200000290000000000000001 /* LocalAlbumDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAlbumDetailView.swift; sourceTree = "<group>"; };
+		200000300000000000000001 /* DriveAlbumDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveAlbumDetailView.swift; sourceTree = "<group>"; };
+		200000310000000000000001 /* DriveFolderPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFolderPickerView.swift; sourceTree = "<group>"; };
 		200000900000000000000001 /* FFMiniMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FFMiniMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		200000910000000000000001 /* FFMiniMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FFMiniMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -132,6 +142,7 @@
 				200000030000000000000001 /* Track.swift */,
 				200000040000000000000001 /* DriveItem.swift */,
 				200000050000000000000001 /* PlaybackState.swift */,
+				200000270000000000000001 /* Album.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -154,11 +165,23 @@
 			children = (
 				200000120000000000000001 /* RootTabView.swift */,
 				350000070000000000000001 /* Library */,
+				350000140000000000000001 /* Albums */,
 				350000080000000000000001 /* GoogleDrive */,
 				350000090000000000000001 /* Player */,
 				350000100000000000000001 /* Settings */,
 			);
 			path = Views;
+			sourceTree = "<group>";
+		};
+		350000140000000000000001 /* Albums */ = {
+			isa = PBXGroup;
+			children = (
+				200000280000000000000001 /* AlbumsTabView.swift */,
+				200000290000000000000001 /* LocalAlbumDetailView.swift */,
+				200000300000000000000001 /* DriveAlbumDetailView.swift */,
+				200000310000000000000001 /* DriveFolderPickerView.swift */,
+			);
+			path = Albums;
 			sourceTree = "<group>";
 		};
 		350000070000000000000001 /* Library */ = {
@@ -361,6 +384,11 @@
 				100000190000000000000001 /* MiniPlayerBar.swift in Sources */,
 				100000200000000000000001 /* NowPlayingView.swift in Sources */,
 				100000210000000000000001 /* SettingsView.swift in Sources */,
+				100000260000000000000001 /* Album.swift in Sources */,
+				100000270000000000000001 /* AlbumsTabView.swift in Sources */,
+				100000280000000000000001 /* LocalAlbumDetailView.swift in Sources */,
+				100000290000000000000001 /* DriveAlbumDetailView.swift in Sources */,
+				100000300000000000000001 /* DriveFolderPickerView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

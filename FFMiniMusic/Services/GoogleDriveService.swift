@@ -21,6 +21,16 @@ enum DriveQueryBuilder {
         return "'\(safeID)' in parents and trashed = false and (mimeType = '\(DriveItem.folderMimeType)' or \(audioFilterClause))"
     }
 
+    static func foldersOnlyQuery(folderID: String) -> String {
+        let safeID = escapeQueryValue(folderID)
+        return "'\(safeID)' in parents and trashed = false and mimeType = '\(DriveItem.folderMimeType)'"
+    }
+
+    static func audioFilesOnlyQuery(folderID: String) -> String {
+        let safeID = escapeQueryValue(folderID)
+        return "'\(safeID)' in parents and trashed = false and (\(audioFilterClause))"
+    }
+
     static func audioSearchQuery(keyword: String) -> String {
         let safeKeyword = escapeQueryValue(keyword.trimmingCharacters(in: .whitespacesAndNewlines))
         return "trashed = false and (\(audioFilterClause)) and name contains '\(safeKeyword)'"
@@ -147,6 +157,8 @@ final class GoogleDriveService: DriveAudioResolving {
     private(set) var activeDownloads: [String: Double] = [:]
     private(set) var offlineFileIDs: Set<String> = []
     private(set) var cachedFileIDs: Set<String> = []
+    private(set) var driveAlbums: [DriveAlbum] = []
+    private(set) var refreshingAlbumIDs: Set<String> = []
 
     private var currentUser: GIDGoogleUser?
     private let session: URLSession
@@ -155,6 +167,10 @@ final class GoogleDriveService: DriveAudioResolving {
     private let offlineDirectory: URL
     private let documentsDirectory: URL
     private weak var libraryService: LocalMusicLibraryService?
+
+    private var driveAlbumsIndexURL: URL {
+        documentsDirectory.appendingPathComponent("drive_albums.json")
+    }
 
     init(
         cacheDirectory: URL? = nil,
@@ -171,6 +187,7 @@ final class GoogleDriveService: DriveAudioResolving {
 
         ensureDirectoriesExist()
         refreshStorageIndexes()
+        loadDriveAlbums()
     }
 
     func attachLibraryService(_ library: LocalMusicLibraryService) {
@@ -206,7 +223,147 @@ final class GoogleDriveService: DriveAudioResolving {
         cachedFileIDs.contains(fileId)
     }
 
+    // MARK: - Drive Albums Persistence & Management
+
+    func loadDriveAlbums() {
+        guard fileManager.fileExists(atPath: driveAlbumsIndexURL.path) else {
+            driveAlbums = []
+            return
+        }
+        do {
+            let data = try Data(contentsOf: driveAlbumsIndexURL)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            driveAlbums = try decoder.decode([DriveAlbum].self, from: data)
+        } catch {
+            driveAlbums = []
+        }
+    }
+
+    private func saveDriveAlbums() {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(driveAlbums)
+            try data.write(to: driveAlbumsIndexURL, options: .atomic)
+        } catch {
+            // Keep in-memory state consistent even if disk write fails.
+        }
+    }
+
+    func saveDriveAlbum(_ album: DriveAlbum) {
+        if let index = driveAlbums.firstIndex(where: { $0.id == album.id }) {
+            driveAlbums[index] = album
+        } else {
+            driveAlbums.insert(album, at: 0)
+        }
+        saveDriveAlbums()
+    }
+
+    func removeDriveAlbum(id: String) {
+        driveAlbums.removeAll { $0.id == id }
+        saveDriveAlbums()
+    }
+
+    func isRefreshingAlbum(id: String) -> Bool {
+        refreshingAlbumIDs.contains(id)
+    }
+
+    @discardableResult
+    func addDriveAlbum(folder: DriveFolderCrumb) async throws -> DriveAlbum {
+        refreshingAlbumIDs.insert(folder.id)
+        defer { refreshingAlbumIDs.remove(folder.id) }
+
+        let audioItems = try await listAllAudioFiles(inFolder: folder.id)
+        let now = Date()
+        let existingDateAdded = driveAlbums.first(where: { $0.id == folder.id })?.dateAdded ?? now
+        let album = DriveAlbum(
+            id: folder.id,
+            name: CJKTextDecoder.repairMojibakeIfNeeded(folder.name),
+            items: audioItems,
+            dateAdded: existingDateAdded,
+            lastRefreshed: now
+        )
+        saveDriveAlbum(album)
+        return album
+    }
+
+    @discardableResult
+    func refreshDriveAlbum(id: String) async throws -> DriveAlbum {
+        guard let existing = driveAlbums.first(where: { $0.id == id }) else {
+            throw DriveError.albumNotFound
+        }
+
+        refreshingAlbumIDs.insert(id)
+        defer { refreshingAlbumIDs.remove(id) }
+
+        async let fetchedName = fetchFolderName(folderID: id)
+        let audioItems = try await listAllAudioFiles(inFolder: id)
+        let resolvedName = (try? await fetchedName) ?? existing.name
+
+        var updated = existing
+        updated.name = CJKTextDecoder.repairMojibakeIfNeeded(resolvedName)
+        updated.items = audioItems
+        updated.lastRefreshed = Date()
+
+        saveDriveAlbum(updated)
+        return updated
+    }
+
     // MARK: - Browse & Search (Google Drive REST API v3 via URLSession)
+
+    func listFolders(
+        inFolder folderID: String = DriveFolderCrumb.root.id,
+        pageToken: String? = nil
+    ) async throws -> (items: [DriveItem], nextPageToken: String?) {
+        let queryItems = Self.buildListQueryItems(
+            q: DriveQueryBuilder.foldersOnlyQuery(folderID: folderID),
+            orderBy: "name_natural",
+            pageSize: 100,
+            pageToken: pageToken
+        )
+        return try await executeListRequest(queryItems: queryItems, includeFolders: true)
+    }
+
+    func listAllAudioFiles(inFolder folderID: String) async throws -> [DriveItem] {
+        var allAudio: [DriveItem] = []
+        var nextToken: String?
+        let maxPages = 20
+
+        for _ in 0..<maxPages {
+            let queryItems = Self.buildListQueryItems(
+                q: DriveQueryBuilder.audioFilesOnlyQuery(folderID: folderID),
+                orderBy: "name_natural",
+                pageSize: 100,
+                pageToken: nextToken
+            )
+            let page = try await executeListRequest(queryItems: queryItems, includeFolders: false)
+            allAudio.append(contentsOf: page.items)
+            guard let token = page.nextPageToken, !token.isEmpty else { break }
+            nextToken = token
+        }
+
+        return allAudio
+    }
+
+    private func fetchFolderName(folderID: String) async throws -> String? {
+        let encodedID = folderID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? folderID
+        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)") else {
+            throw DriveError.invalidRequestURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "fields", value: "id,name"),
+            URLQueryItem(name: "supportsAllDrives", value: "true")
+        ]
+        guard let url = components.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        let data = try await performAuthorizedDataRequest(url: url)
+        let decoded = try JSONDecoder().decode(DriveFileListResponse.RawFile.self, from: data)
+        return decoded.name
+    }
 
     func listItems(
         inFolder folderID: String = DriveFolderCrumb.root.id,
@@ -303,7 +460,7 @@ final class GoogleDriveService: DriveAudioResolving {
         return destination
     }
 
-    func downloadForOffline(item: DriveItem) async throws -> Track {
+    func downloadForOffline(item: DriveItem, albumName: String = "") async throws -> Track {
         guard item.isAudio else {
             throw DriveError.notAnAudioFile
         }
@@ -325,10 +482,10 @@ final class GoogleDriveService: DriveAudioResolving {
         let metadata = await AudioMetadataExtractor.extract(from: offlineURL)
         let artworkPath = saveArtworkIfPresent(metadata.artworkData, trackID: "gdrive-\(item.id)")
 
-        var track = item.toTrack(offlineRelativePath: "DriveOffline/\(filename)")
+        var track = item.toTrack(albumName: albumName, offlineRelativePath: "DriveOffline/\(filename)")
         track.title = metadata.title ?? item.displayTitle
         track.artist = metadata.artist ?? "Google Drive"
-        track.album = metadata.album ?? ""
+        track.album = metadata.album ?? albumName
         track.duration = metadata.duration
         track.artworkRelativePath = artworkPath
 
@@ -563,6 +720,7 @@ final class GoogleDriveService: DriveAudioResolving {
         case notSignedIn
         case missingFileID
         case notAnAudioFile
+        case albumNotFound
         case invalidRequestURL
         case invalidResponse
         case apiError(statusCode: Int, message: String)
@@ -575,6 +733,8 @@ final class GoogleDriveService: DriveAudioResolving {
                 return "Invalid Google Drive file identifier."
             case .notAnAudioFile:
                 return "The selected Google Drive item is not an audio file."
+            case .albumNotFound:
+                return "This Google Drive album could not be found."
             case .invalidRequestURL:
                 return "Could not construct a valid Google Drive request URL."
             case .invalidResponse:

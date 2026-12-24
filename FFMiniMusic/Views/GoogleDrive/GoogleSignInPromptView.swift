@@ -5,8 +5,8 @@ struct GoogleSignInPromptView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 24) {
-                Spacer(minLength: 24)
+            VStack(spacing: 22) {
+                Spacer(minLength: 16)
 
                 ZStack {
                     Circle()
@@ -17,10 +17,10 @@ struct GoogleSignInPromptView: View {
                                 endPoint: .bottomTrailing
                             )
                         )
-                        .frame(width: 96, height: 96)
+                        .frame(width: 88, height: 88)
 
                     Image(systemName: "externaldrive.fill.badge.icloud")
-                        .font(.system(size: 42))
+                        .font(.system(size: 38))
                         .foregroundStyle(.blue)
                 }
 
@@ -28,12 +28,14 @@ struct GoogleSignInPromptView: View {
                     Text("Connect Google Drive")
                         .font(.title2.bold())
 
-                    Text("Browse your Drive folders, search audio files, play with automatic caching, and download tracks for offline listening.")
+                    Text("Pick specific folders from Google Drive as music albums, play with automatic caching, and save tracks offline.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
                 }
+
+                privacyAssuranceCard
 
                 if !googleAuth.isConfigured {
                     configurationWarningCard
@@ -64,7 +66,7 @@ struct GoogleSignInPromptView: View {
                         .controlSize(.large)
                         .disabled(googleAuth.isBusy)
                     }
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, 20)
                 } else {
                     VStack(spacing: 12) {
                         Button {
@@ -87,12 +89,12 @@ struct GoogleSignInPromptView: View {
                         .controlSize(.large)
                         .disabled(googleAuth.isBusy)
 
-                        Label("Direct on-device OAuth 2.0 (PKCE) — no backend server required", systemImage: "checkmark.shield.fill")
+                        Text("Prefer not to sign in? You can also import audio files directly via the iOS Files app in the Library tab.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, 20)
                 }
 
                 if let errorMessage = googleAuth.errorMessage {
@@ -109,10 +111,50 @@ struct GoogleSignInPromptView: View {
                     .padding(.horizontal, 20)
                 }
 
-                Spacer(minLength: 40)
+                Spacer(minLength: 28)
             }
         }
         .background(Color(.systemGroupedBackground))
+    }
+
+    private var privacyAssuranceCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Privacy & Data Access", systemImage: "checkmark.shield.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.green)
+
+            VStack(alignment: .leading, spacing: 8) {
+                privacyRow(
+                    icon: "iphone.gen3",
+                    text: "100% on-device OAuth 2.0 (PKCE) — no backend server ever sees your token or files."
+                )
+                privacyRow(
+                    icon: "music.note",
+                    text: "Read-only access: FFMini Music only queries folder names when you pick an album and audio files inside folders you select. Documents, photos, and other files are never read."
+                )
+                privacyRow(
+                    icon: "hand.raised.fill",
+                    text: "You can remove albums or revoke Google access anytime in Settings."
+                )
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 20)
+    }
+
+    private func privacyRow(icon: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+                .padding(.top, 2)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var configurationWarningCard: some View {

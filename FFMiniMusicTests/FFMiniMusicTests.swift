@@ -288,5 +288,114 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertTrue(config.isGoogleSignInConfigured)
         XCTAssertTrue(config.hasRegisteredCallbackURLScheme)
     }
+
+    // MARK: - MiniPlayerScrubMath Tests
+
+    func testMiniPlayerDirectScrubbingClampsToBounds() {
+        XCTAssertEqual(MiniPlayerScrubMath.directSeekTime(locationX: -20, width: 200, duration: 100), 0, accuracy: 0.001)
+        XCTAssertEqual(MiniPlayerScrubMath.directSeekTime(locationX: 100, width: 200, duration: 100), 50, accuracy: 0.001)
+        XCTAssertEqual(MiniPlayerScrubMath.directSeekTime(locationX: 250, width: 200, duration: 100), 100, accuracy: 0.001)
+        XCTAssertEqual(MiniPlayerScrubMath.directSeekTime(locationX: 50, width: 0, duration: 100), 0, accuracy: 0.001)
+    }
+
+    func testMiniPlayerRelativeScrubbingLeftAndRight() {
+        XCTAssertEqual(
+            MiniPlayerScrubMath.relativeSeekTime(startTime: 60, translationX: 50, width: 200, duration: 200),
+            110,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            MiniPlayerScrubMath.relativeSeekTime(startTime: 60, translationX: -50, width: 200, duration: 200),
+            10,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            MiniPlayerScrubMath.relativeSeekTime(startTime: 10, translationX: -100, width: 200, duration: 200),
+            0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            MiniPlayerScrubMath.relativeSeekTime(startTime: 180, translationX: 100, width: 200, duration: 200),
+            200,
+            accuracy: 0.001
+        )
+    }
+
+    // MARK: - Albums & Scoped Drive Queries Tests
+
+    func testLocalAlbumGroupingSeparatesLocalAndExcludesDrive() {
+        let tracks = [
+            Track(id: "1", title: "B Song", artist: "Alice", album: "Sunset", duration: 120, source: .localFile),
+            Track(id: "2", title: "A Song", artist: "Alice", album: "Sunset", duration: 180, source: .appleMusic),
+            Track(id: "3", title: "Loose Track", artist: "", album: "", duration: 90, source: .localFile),
+            Track(id: "4", title: "Drive Offline", artist: "Drive", album: "Cloud Mix", duration: 200, source: .googleDrive)
+        ]
+
+        let albums = LocalAlbum.grouped(from: tracks)
+        XCTAssertEqual(albums.count, 2)
+        XCTAssertEqual(albums[0].name, "Sunset")
+        XCTAssertEqual(albums[0].artist, "Alice")
+        XCTAssertEqual(albums[0].tracks.map(\.title), ["A Song", "B Song"])
+        XCTAssertEqual(albums[0].totalDuration, 300, accuracy: 0.001)
+
+        XCTAssertEqual(albums[1].name, "Local Phone Music")
+        XCTAssertEqual(albums[1].tracks.count, 1)
+    }
+
+    func testScopedDriveQueriesFilterFoldersAndAudioSeparately() {
+        let foldersQuery = DriveQueryBuilder.foldersOnlyQuery(folderID: "folder-1")
+        XCTAssertTrue(foldersQuery.contains("'folder-1' in parents"))
+        XCTAssertTrue(foldersQuery.contains("mimeType = '\(DriveItem.folderMimeType)'"))
+        XCTAssertFalse(foldersQuery.contains("audio/"))
+
+        let audioQuery = DriveQueryBuilder.audioFilesOnlyQuery(folderID: "folder-1")
+        XCTAssertTrue(audioQuery.contains("'folder-1' in parents"))
+        XCTAssertTrue(audioQuery.contains("mimeType contains 'audio/'"))
+        XCTAssertFalse(audioQuery.contains(DriveItem.folderMimeType))
+    }
+
+    @MainActor
+    func testDriveAlbumPersistenceUpdateAndRemove() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-drive-albums-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let service = GoogleDriveService(cacheDirectory: tempDir.appendingPathComponent("cache"), documentsDirectory: tempDir)
+        let song = DriveItem(
+            id: "file-1",
+            name: "01 Track.mp3",
+            mimeType: "audio/mpeg",
+            size: 4_000_000,
+            modifiedTime: nil,
+            fileExtension: "mp3"
+        )
+        let album = DriveAlbum(
+            id: "folder-abc",
+            name: "Road Trip",
+            items: [song],
+            dateAdded: Date(),
+            lastRefreshed: Date()
+        )
+
+        service.saveDriveAlbum(album)
+        XCTAssertEqual(service.driveAlbums.count, 1)
+        XCTAssertEqual(service.driveAlbums.first?.name, "Road Trip")
+
+        let tracks = album.toTracks { _ in nil }
+        XCTAssertEqual(tracks.first?.album, "Road Trip")
+
+        // Reload in a fresh service instance to verify JSON persistence.
+        let reloaded = GoogleDriveService(cacheDirectory: tempDir.appendingPathComponent("cache"), documentsDirectory: tempDir)
+        XCTAssertEqual(reloaded.driveAlbums.count, 1)
+        XCTAssertEqual(reloaded.driveAlbums.first?.id, "folder-abc")
+        XCTAssertEqual(reloaded.driveAlbums.first?.items.count, 1)
+
+        reloaded.removeDriveAlbum(id: "folder-abc")
+        XCTAssertTrue(reloaded.driveAlbums.isEmpty)
+
+        let afterRemove = GoogleDriveService(cacheDirectory: tempDir.appendingPathComponent("cache"), documentsDirectory: tempDir)
+        XCTAssertTrue(afterRemove.driveAlbums.isEmpty)
+    }
 }
 

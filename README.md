@@ -78,8 +78,15 @@ This project is preconfigured for Xcode Cloud with:
 1. **Push this project to a hosted Git repo** (GitHub, GitLab, or Bitbucket).
 2. Open `FFMiniMusic.xcodeproj` in Xcode → select the **FFMiniMusic** target → **Signing & Capabilities** → choose your **Apple Developer Team** (and update the Bundle Identifier if `com.ffmini.music` is already claimed in App Store Connect — if you change it, update the Bundle ID in your Google Cloud iOS OAuth client as well).
 3. In Xcode, open **Integrate → Create Workflow…** (or **Product → Xcode Cloud → Create Workflow…**), select `FFMiniMusic`, and grant App Store Connect access to your Git repository.
-4. In the workflow's **Environment → Environment Variables**, add a **Secret** variable:
-   - `GOOGLE_CLIENT_ID` = `<YOUR_IOS_CLIENT_ID>.apps.googleusercontent.com`
-   - *(Optional)* `GOOGLE_REVERSED_CLIENT_ID` = `com.googleusercontent.apps.<YOUR_IOS_CLIENT_ID>` (auto-derived if omitted)
-5. Save the workflow and click **Start Build**.
+4. In the workflow's **Start Conditions**:
+   - Remove **Branch Changes**.
+   - Add **Tag Changes** → **Custom Tags** → **Tags Beginning With** → `ios-`.
+   - Keep **Manual Start - Branch** (`main`) for on-demand builds.
+5. In the workflow's **Environment → Environment Variables**, add:
+   - `GOOGLE_CLIENT_ID` = `<YOUR_IOS_CLIENT_ID>.apps.googleusercontent.com` *(optional: mark as Secret)*
+   - *(Optional)* `GOOGLE_REVERSED_CLIENT_ID` = `com.googleusercontent.apps.<YOUR_IOS_CLIENT_ID>` *(auto-derived by `ci_post_clone.sh` if omitted)*
+6. Save the workflow. To trigger a release build anytime, push a tag starting with `ios-`:
+   ```bash
+   git tag ios-1.0.0 && git push origin ios-1.0.0
+   ```
 

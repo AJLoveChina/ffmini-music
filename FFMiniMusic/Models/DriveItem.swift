@@ -7,7 +7,7 @@ struct DriveFolderCrumb: Identifiable, Hashable, Sendable {
     static let root = DriveFolderCrumb(id: "root", name: "My Drive")
 }
 
-struct DriveItem: Identifiable, Hashable, Sendable {
+struct DriveItem: Identifiable, Codable, Hashable, Sendable {
     static let folderMimeType = "application/vnd.google-apps.folder"
     static let supportedAudioExtensions: Set<String> = [
         "mp3", "m4a", "aac", "flac", "wav", "aiff", "aif", "alac", "caf", "mp4", "ogg"
@@ -54,12 +54,12 @@ struct DriveItem: Identifiable, Hashable, Sendable {
         return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 
-    func toTrack(offlineRelativePath: String? = nil) -> Track {
+    func toTrack(albumName: String = "", offlineRelativePath: String? = nil) -> Track {
         Track(
             id: "gdrive-\(id)",
             title: displayTitle,
             artist: "Google Drive",
-            album: "",
+            album: albumName,
             duration: 0,
             source: .googleDrive,
             localRelativePath: offlineRelativePath,
