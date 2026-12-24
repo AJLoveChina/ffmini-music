@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import UIKit
 
 protocol DriveAudioResolving: AnyObject {
     @MainActor
@@ -10,18 +11,52 @@ protocol DriveAudioResolving: AnyObject {
     ) async throws -> URL
 }
 
+/// Separate observable container for high-frequency playback timestamps so views that only
+/// care about track metadata or play/pause state never re-render on periodic time ticks.
+@MainActor
+@Observable
+final class PlaybackTimeline {
+    var currentTime: TimeInterval = 0
+    var duration: TimeInterval = 0
+
+    func update(currentTime newTime: TimeInterval?, duration newDuration: TimeInterval?) {
+        if let newTime, newTime.isFinite, newTime >= 0, abs(newTime - currentTime) >= 0.1 {
+            currentTime = newTime
+        }
+        if let newDuration, newDuration.isFinite, newDuration > 0, abs(newDuration - duration) >= 0.05 {
+            duration = newDuration
+        }
+    }
+
+    func reset(duration newDuration: TimeInterval = 0) {
+        if currentTime != 0 {
+            currentTime = 0
+        }
+        let safeDuration = (newDuration.isFinite && newDuration > 0) ? newDuration : 0
+        if duration != safeDuration {
+            duration = safeDuration
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class AudioPlayerService {
     private(set) var queue = PlaybackQueue()
     private(set) var status: PlaybackStatus = .idle
-    private(set) var currentTime: TimeInterval = 0
-    private(set) var duration: TimeInterval = 0
-    var isPresentingNowPlaying: Bool = false
+    let timeline = PlaybackTimeline()
+    var isPresentingNowPlaying: Bool = false {
+        didSet {
+            guard oldValue != isPresentingNowPlaying else { return }
+            updateTimeObserverState()
+        }
+    }
 
     var currentTrack: Track? { queue.currentTrack }
     var isPlaying: Bool { status.isPlaying }
     var isLoading: Bool { status.isLoading }
+    var currentTime: TimeInterval { timeline.currentTime }
+    var duration: TimeInterval { timeline.duration }
 
     var loadingProgress: Double? {
         if case .loading(let progress) = status { return progress }
@@ -33,8 +68,13 @@ final class AudioPlayerService {
         return nil
     }
 
+    /// Exposed for unit testing to verify periodic timer wakeups are suspended in background or while paused.
+    var isTimeObserverActive: Bool { timeObserverToken != nil }
+    private(set) var currentTimeObserverInterval: TimeInterval?
+
     private let player = AVPlayer()
     private let nowPlaying = NowPlayingManager()
+    private let audioSessionQueue = DispatchQueue(label: "com.ffmini.music.audiosession", qos: .userInitiated)
     private weak var driveResolver: DriveAudioResolving?
     private var onTrackMetadataEnriched: ((Track) -> Void)?
 
@@ -42,9 +82,14 @@ final class AudioPlayerService {
     private var endObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
     private var wasPlayingBeforeInterruption = false
+    private var isAppInForeground: Bool
+    private var isAudioSessionConfigured = false
+    private var isAudioSessionActive = false
 
     init(
         driveResolver: DriveAudioResolving? = nil,
@@ -52,10 +97,12 @@ final class AudioPlayerService {
     ) {
         self.driveResolver = driveResolver
         self.onTrackMetadataEnriched = onTrackMetadataEnriched
+        self.isAppInForeground = UIApplication.shared.applicationState != .background
 
+        configurePlayerForAudioOnly()
         configureAudioSession()
-        configureTimeObserver()
         configureSystemNotifications()
+        configureLifecycleNotifications()
         configureRemoteCommands()
     }
 
@@ -114,7 +161,12 @@ final class AudioPlayerService {
         if currentTrack != nil {
             status = .paused
         }
+        refreshTimelineSnapshot()
+        updateTimeObserverState()
         syncNowPlaying()
+        if !isAppInForeground {
+            deactivateAudioSessionIfIdle()
+        }
     }
 
     func resume() {
@@ -122,6 +174,7 @@ final class AudioPlayerService {
         activateAudioSession()
         player.play()
         status = .playing
+        updateTimeObserverState()
         syncNowPlaying()
     }
 
@@ -134,7 +187,8 @@ final class AudioPlayerService {
     }
 
     func previousTrack() {
-        if currentTime > 3.0 {
+        refreshTimelineSnapshot()
+        if timeline.currentTime > 3.0 {
             seek(to: 0)
             return
         }
@@ -144,12 +198,13 @@ final class AudioPlayerService {
     }
 
     func seek(to time: TimeInterval) {
-        let clamped = max(0, min(time, max(duration, 0)))
+        let clamped = max(0, min(time, max(timeline.duration, 0)))
+        timeline.currentTime = clamped
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.currentTime = clamped
+                self.timeline.currentTime = clamped
                 self.syncNowPlaying()
             }
         }
@@ -163,6 +218,21 @@ final class AudioPlayerService {
         queue.repeatMode = queue.repeatMode.next()
     }
 
+    /// Exposed so scene lifecycle changes or tests can drive foreground/background energy mode.
+    func setAppInForeground(_ inForeground: Bool) {
+        guard isAppInForeground != inForeground else { return }
+        isAppInForeground = inForeground
+        if inForeground {
+            refreshTimelineSnapshot()
+            updateTimeObserverState()
+        } else {
+            removeTimeObserver()
+            if !isPlaying {
+                deactivateAudioSessionIfIdle()
+            }
+        }
+    }
+
     // MARK: - Track Loading
 
     private func startCurrentTrack() {
@@ -170,16 +240,17 @@ final class AudioPlayerService {
         loadGeneration &+= 1
         let generation = loadGeneration
         player.pause()
-        currentTime = 0
+        removeTimeObserver()
 
         guard let track = currentTrack else {
             status = .idle
-            duration = 0
+            timeline.reset(duration: 0)
             syncNowPlaying()
+            deactivateAudioSessionIfIdle()
             return
         }
 
-        duration = track.duration
+        timeline.reset(duration: track.duration)
         status = .loading(progress: nil)
         syncNowPlaying()
 
@@ -196,6 +267,7 @@ final class AudioPlayerService {
                 self.player.replaceCurrentItem(with: item)
                 self.player.play()
                 self.status = .playing
+                self.updateTimeObserverState()
                 self.syncNowPlaying()
 
                 await self.enrichMetadataIfNeeded(track: track, fileURL: playableURL)
@@ -206,6 +278,7 @@ final class AudioPlayerService {
             } catch {
                 guard !Task.isCancelled, self.loadGeneration == generation else { return }
                 self.status = .failed(error.localizedDescription)
+                self.updateTimeObserverState()
                 self.syncNowPlaying()
             }
         }
@@ -249,18 +322,29 @@ final class AudioPlayerService {
             return
         }
         let clamped = progress.isFinite ? min(1.0, max(0.0, progress)) : nil
+        if case .loading(let existing) = status,
+           let existing, let clamped,
+           abs(existing - clamped) < 0.01, clamped < 1.0 {
+            return
+        }
         status = .loading(progress: clamped)
     }
 
     private func enrichMetadataIfNeeded(track: Track, fileURL: URL) async {
-        guard track.source == .googleDrive || track.duration <= 0 else { return }
-        let metadata = await AudioMetadataExtractor.extract(from: fileURL)
+        let needsDriveEnrichment = track.source == .googleDrive
+            && (track.duration <= 0 || track.artist.isEmpty || track.artist == "Google Drive")
+        guard needsDriveEnrichment || track.duration <= 0 else { return }
+
+        let metadata = await Task.detached(priority: .utility) {
+            await AudioMetadataExtractor.extract(from: fileURL)
+        }.value
+        guard !Task.isCancelled else { return }
 
         var updated = track
         if metadata.duration > 0 {
             updated.duration = metadata.duration
             if currentTrack?.id == track.id {
-                self.duration = metadata.duration
+                timeline.update(currentTime: nil, duration: metadata.duration)
             }
         }
         if let title = metadata.title, !title.isEmpty {
@@ -273,7 +357,11 @@ final class AudioPlayerService {
             updated.album = album
         }
         if let artworkData = metadata.artworkData, updated.artworkRelativePath == nil {
-            if let relPath = try? Self.saveArtwork(artworkData, forTrackID: track.id) {
+            let trackID = track.id
+            let relPath = await Task.detached(priority: .utility) {
+                try? Self.saveArtwork(artworkData, forTrackID: trackID)
+            }.value
+            if let relPath {
                 updated.artworkRelativePath = relPath
             }
         }
@@ -282,7 +370,7 @@ final class AudioPlayerService {
         onTrackMetadataEnriched?(updated)
     }
 
-    private static func saveArtwork(_ data: Data, forTrackID id: String) throws -> String {
+    private nonisolated static func saveArtwork(_ data: Data, forTrackID id: String) throws -> String {
         let dir = Track.documentsDirectory.appendingPathComponent("Artwork", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let safeID = id.replacingOccurrences(of: "/", with: "_")
@@ -292,44 +380,98 @@ final class AudioPlayerService {
         return "Artwork/\(filename)"
     }
 
-    // MARK: - AVAudioSession & Notifications
+    // MARK: - AVPlayer, AVAudioSession & Lifecycle Energy Optimization
+
+    private func configurePlayerForAudioOnly() {
+        player.allowsExternalPlayback = false
+        player.automaticallyWaitsToMinimizeStalling = false
+    }
 
     private func configureAudioSession() {
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
-        } catch {
-            // Audio session activation will be retried when playback begins.
+        guard !isAudioSessionConfigured else { return }
+        isAudioSessionConfigured = true
+        audioSessionQueue.async {
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+            } catch {
+                // Audio session activation will be retried when playback begins.
+            }
         }
     }
 
     private func activateAudioSession() {
-        do {
+        let needsConfig = !isAudioSessionConfigured
+        guard needsConfig || !isAudioSessionActive else { return }
+        isAudioSessionConfigured = true
+        isAudioSessionActive = true
+        audioSessionQueue.async {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
-            try session.setActive(true)
-        } catch {
-            // Ignore simulator-only activation failures if any.
+            if needsConfig {
+                try? session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+            }
+            try? session.setActive(true)
         }
     }
 
-    private func configureTimeObserver() {
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+    private func deactivateAudioSessionIfIdle() {
+        guard isAudioSessionActive, !isPlaying else { return }
+        isAudioSessionActive = false
+        audioSessionQueue.async {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    /// Computes the desired periodic time observer interval:
+    /// - `nil` when app is in background or playback is not active (zero background CPU wakeups!)
+    /// - `0.5s` when full-screen Now Playing scrubber is visible
+    /// - `1.0s` when only the compact Mini Player progress bar is visible
+    static func desiredObserverInterval(
+        isAppInForeground: Bool,
+        isPlaying: Bool,
+        isPresentingNowPlaying: Bool
+    ) -> TimeInterval? {
+        guard isAppInForeground, isPlaying else { return nil }
+        return isPresentingNowPlaying ? 0.5 : 1.0
+    }
+
+    private func updateTimeObserverState() {
+        let desired = Self.desiredObserverInterval(
+            isAppInForeground: isAppInForeground,
+            isPlaying: isPlaying,
+            isPresentingNowPlaying: isPresentingNowPlaying
+        )
+
+        guard desired != currentTimeObserverInterval else { return }
+
+        removeTimeObserver()
+
+        guard let intervalSeconds = desired else { return }
+
+        let interval = CMTime(seconds: intervalSeconds, preferredTimescale: 600)
+        currentTimeObserverInterval = intervalSeconds
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 let seconds = CMTimeGetSeconds(time)
-                if seconds.isFinite && seconds >= 0 {
-                    self.currentTime = seconds
-                }
-                if let itemDuration = self.player.currentItem?.duration {
-                    let dur = CMTimeGetSeconds(itemDuration)
-                    if dur.isFinite && dur > 0 {
-                        self.duration = dur
-                    }
-                }
+                let dur = self.player.currentItem.map { CMTimeGetSeconds($0.duration) }
+                self.timeline.update(currentTime: seconds, duration: dur)
             }
         }
+    }
+
+    private func removeTimeObserver() {
+        if let token = timeObserverToken {
+            player.removeTimeObserver(token)
+            timeObserverToken = nil
+        }
+        currentTimeObserverInterval = nil
+    }
+
+    private func refreshTimelineSnapshot() {
+        let seconds = CMTimeGetSeconds(player.currentTime())
+        let dur = player.currentItem.map { CMTimeGetSeconds($0.duration) }
+        timeline.update(currentTime: seconds, duration: dur)
     }
 
     private func observeItemEnd(_ item: AVPlayerItem) {
@@ -341,16 +483,42 @@ final class AudioPlayerService {
             object: item,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.queue.advance(manual: false) != nil {
                     self.startCurrentTrack()
                 } else {
                     self.status = .paused
-                    self.currentTime = 0
+                    self.timeline.currentTime = 0
                     self.player.seek(to: .zero)
+                    self.updateTimeObserverState()
                     self.syncNowPlaying()
+                    if !self.isAppInForeground {
+                        self.deactivateAudioSessionIfIdle()
+                    }
                 }
+            }
+        }
+    }
+
+    private func configureLifecycleNotifications() {
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.setAppInForeground(false)
+            }
+        }
+
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.setAppInForeground(true)
             }
         }
     }
@@ -369,11 +537,12 @@ final class AudioPlayerService {
             let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
 
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 switch type {
                 case .began:
                     self.wasPlayingBeforeInterruption = self.isPlaying
+                    self.isAudioSessionActive = false
                     if self.isPlaying {
                         self.pause()
                     }
@@ -399,7 +568,7 @@ final class AudioPlayerService {
                   reason == .oldDeviceUnavailable else {
                 return
             }
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.pause()
             }
         }
@@ -419,10 +588,12 @@ final class AudioPlayerService {
     }
 
     private func syncNowPlaying() {
+        let elapsed = CMTimeGetSeconds(player.currentTime())
+        let safeElapsed = (elapsed.isFinite && elapsed >= 0) ? elapsed : timeline.currentTime
         nowPlaying.update(
             track: currentTrack,
-            elapsedTime: currentTime,
-            duration: duration,
+            elapsedTime: safeElapsed,
+            duration: timeline.duration,
             isPlaying: isPlaying
         )
     }

@@ -588,6 +588,65 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertNil(combined[2].localRelativePath)
         XCTAssertEqual(combined[2].dateAdded, fixedDate)
     }
+
+    // MARK: - Playback Energy & Timeline Optimization Tests
+
+    @MainActor
+    func testDesiredTimeObserverIntervalSuspendsInBackgroundAndWhenPaused() {
+        XCTAssertNil(
+            AudioPlayerService.desiredObserverInterval(
+                isAppInForeground: false,
+                isPlaying: true,
+                isPresentingNowPlaying: false
+            )
+        )
+        XCTAssertNil(
+            AudioPlayerService.desiredObserverInterval(
+                isAppInForeground: false,
+                isPlaying: true,
+                isPresentingNowPlaying: true
+            )
+        )
+        XCTAssertNil(
+            AudioPlayerService.desiredObserverInterval(
+                isAppInForeground: true,
+                isPlaying: false,
+                isPresentingNowPlaying: true
+            )
+        )
+        XCTAssertEqual(
+            AudioPlayerService.desiredObserverInterval(
+                isAppInForeground: true,
+                isPlaying: true,
+                isPresentingNowPlaying: false
+            ),
+            1.0
+        )
+        XCTAssertEqual(
+            AudioPlayerService.desiredObserverInterval(
+                isAppInForeground: true,
+                isPlaying: true,
+                isPresentingNowPlaying: true
+            ),
+            0.5
+        )
+    }
+
+    @MainActor
+    func testPlaybackTimelineIgnoresNoOpTinyDeltas() {
+        let timeline = PlaybackTimeline()
+        timeline.update(currentTime: 10.0, duration: 240.0)
+        XCTAssertEqual(timeline.currentTime, 10.0, accuracy: 0.001)
+        XCTAssertEqual(timeline.duration, 240.0, accuracy: 0.001)
+
+        timeline.update(currentTime: 10.04, duration: 240.01)
+        XCTAssertEqual(timeline.currentTime, 10.0, accuracy: 0.001)
+        XCTAssertEqual(timeline.duration, 240.0, accuracy: 0.001)
+
+        timeline.update(currentTime: 11.0, duration: 245.0)
+        XCTAssertEqual(timeline.currentTime, 11.0, accuracy: 0.001)
+        XCTAssertEqual(timeline.duration, 245.0, accuracy: 0.001)
+    }
 }
 
 private final class MockDriveAudioResolver: DriveAudioResolving {

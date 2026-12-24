@@ -201,7 +201,7 @@ struct DriveFolderView: View {
                             Image(systemName: player.isPlaying ? "waveform" : "pause.fill")
                                 .font(.system(size: 16, weight: .bold))
                                 .foregroundStyle(.white)
-                                .symbolEffect(.variableColor.iterative, isActive: player.isPlaying)
+                                .contentTransition(.symbolEffect(.replace))
                         } else {
                             Image(systemName: "music.note")
                                 .font(.system(size: 18, weight: .semibold))

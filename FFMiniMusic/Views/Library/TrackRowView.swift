@@ -1,26 +1,50 @@
+import ImageIO
 import SwiftUI
 import UIKit
 
 @MainActor
 private final class ArtworkImageCache {
     static let shared = ArtworkImageCache()
-    private let cache = NSCache<NSURL, UIImage>()
+    private let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 120
+        cache.totalCostLimit = 24 * 1024 * 1024 // 24 MB cap
+        return cache
+    }()
 
-    private init() {
-        cache.countLimit = 200
-    }
+    private init() {}
 
-    func image(for url: URL) -> UIImage? {
-        let key = url as NSURL
+    func image(for url: URL, pointSize: CGFloat) -> UIImage? {
+        // Quantize pixel size into two buckets (thumbnail vs large cover) to avoid duplicate decodes
+        // while never loading full 3000x3000 embedded artwork for 52pt rows.
+        let maxPixelSize = pointSize <= 80 ? 160 : 600
+        let key = "\(url.path)#\(maxPixelSize)" as NSString
         if let cached = cache.object(forKey: key) {
             return cached
         }
-        guard let data = try? Data(contentsOf: url),
-              let decoded = UIImage(data: data) else {
+        guard let decoded = Self.downsampledImage(at: url, maxPixelSize: maxPixelSize) else {
             return nil
         }
-        cache.setObject(decoded, forKey: key)
+        let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+        cache.setObject(decoded, forKey: key, cost: cost)
         return decoded
+    }
+
+    private static func downsampledImage(at url: URL, maxPixelSize: Int) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
     }
 }
 
@@ -33,7 +57,7 @@ struct ArtworkThumbnailView: View {
     var body: some View {
         Group {
             if let artworkURL,
-               let image = ArtworkImageCache.shared.image(for: artworkURL) {
+               let image = ArtworkImageCache.shared.image(for: artworkURL, pointSize: size) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -90,7 +114,6 @@ struct TrackRowView: View {
                     size: 52,
                     cornerRadius: 10
                 )
-                .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
 
                 if isCurrentTrack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -104,7 +127,7 @@ struct TrackRowView: View {
                         Image(systemName: isPlaying ? "waveform" : "pause.fill")
                             .font(.system(size: 17, weight: .bold))
                             .foregroundStyle(.white)
-                            .symbolEffect(.variableColor.iterative, isActive: isPlaying)
+                            .contentTransition(.symbolEffect(.replace))
                     }
                 }
             }
@@ -148,7 +171,7 @@ struct TrackRowView: View {
 
                     HStack(spacing: 4) {
                         if track.source == .googleDrive {
-                            if track.hasLocalFileOnDisk {
+                            if track.localRelativePath != nil {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(.green)

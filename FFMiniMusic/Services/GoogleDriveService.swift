@@ -108,31 +108,62 @@ private struct DriveAPIErrorEnvelope: Decodable {
     let error: Body?
 }
 
-/// Thread-safe `URLSessionTaskDelegate` that observes download progress via KVO for `URLSession.download(for:delegate:)`.
+/// Thread-safe `URLSessionTaskDelegate` that observes download progress via KVO for `URLSession.download(for:delegate:)`,
+/// throttled to avoid main-thread storms during high-bandwidth streams.
 private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var observation: NSKeyValueObservation?
     private var isInvalidated = false
+    private var lastReportedTime: CFAbsoluteTime = 0
+    private var lastReportedFraction: Double = -1
     private let expectedSize: Int64?
+    private let minIntervalSeconds: CFAbsoluteTime
     private let onProgress: @Sendable (Double) -> Void
 
-    init(expectedSize: Int64?, onProgress: @escaping @Sendable (Double) -> Void) {
+    init(
+        expectedSize: Int64?,
+        minIntervalSeconds: CFAbsoluteTime = 0.15,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) {
         self.expectedSize = expectedSize
+        self.minIntervalSeconds = minIntervalSeconds
         self.onProgress = onProgress
     }
 
     func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
         let expected = expectedSize
         let callback = onProgress
+        let minInterval = minIntervalSeconds
         let obs = task.observe(\.countOfBytesReceived, options: [.new]) { [weak self] task, _ in
-            guard let self, !self.hasBeenInvalidated() else { return }
+            guard let self else { return }
             let received = task.countOfBytesReceived
             let denominator = task.countOfBytesExpectedToReceive > 0
                 ? task.countOfBytesExpectedToReceive
                 : (expected ?? 0)
             guard denominator > 0 else { return }
             let fraction = min(1.0, max(0.0, Double(received) / Double(denominator)))
-            callback(fraction)
+
+            let now = CFAbsoluteTimeGetCurrent()
+            let shouldEmit: Bool
+            self.lock.lock()
+            if self.isInvalidated {
+                shouldEmit = false
+            } else {
+                let elapsed = now - self.lastReportedTime
+                let delta = abs(fraction - self.lastReportedFraction)
+                if fraction >= 1.0 || self.lastReportedFraction < 0 || (elapsed >= minInterval && delta >= 0.01) {
+                    self.lastReportedTime = now
+                    self.lastReportedFraction = fraction
+                    shouldEmit = true
+                } else {
+                    shouldEmit = false
+                }
+            }
+            self.lock.unlock()
+
+            if shouldEmit {
+                callback(fraction)
+            }
         }
         lock.lock()
         if isInvalidated {
@@ -142,12 +173,6 @@ private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, 
         }
         observation = obs
         lock.unlock()
-    }
-
-    private func hasBeenInvalidated() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isInvalidated
     }
 
     func invalidate() {
@@ -183,6 +208,7 @@ final class GoogleDriveService: DriveAudioResolving {
     private let offlineDirectory: URL
     private let documentsDirectory: URL
     private weak var libraryService: LocalMusicLibraryService?
+    private var offlineFilenamesByID: [String: String] = [:]
 
     private var driveAlbumsIndexURL: URL {
         documentsDirectory.appendingPathComponent("drive_albums.json")
@@ -220,15 +246,23 @@ final class GoogleDriveService: DriveAudioResolving {
     }
 
     func refreshStorageIndexes() {
-        offlineFileIDs = indexedFileIDs(in: offlineDirectory)
-        cachedFileIDs = indexedFileIDs(in: cacheDirectory)
+        let offlineMap = indexedFilenamesByID(in: offlineDirectory)
+        offlineFilenamesByID = offlineMap
+        offlineFileIDs = Set(offlineMap.keys)
+        cachedFileIDs = Set(indexedFilenamesByID(in: cacheDirectory).keys)
     }
 
-    private func indexedFileIDs(in directory: URL) -> Set<String> {
+    private func indexedFilenamesByID(in directory: URL) -> [String: String] {
         guard let files = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
-            return []
+            return [:]
         }
-        return Set(files.map { $0.deletingPathExtension().lastPathComponent })
+        var map: [String: String] = [:]
+        map.reserveCapacity(files.count)
+        for file in files {
+            let key = file.deletingPathExtension().lastPathComponent
+            map[key] = file.lastPathComponent
+        }
+        return map
     }
 
     func isDownloadedOffline(fileId: String) -> Bool {
@@ -544,8 +578,8 @@ final class GoogleDriveService: DriveAudioResolving {
     }
 
     func offlineRelativePath(forFileID fileId: String) -> String? {
-        guard let url = existingFileURL(forFileID: fileId, in: offlineDirectory) else { return nil }
-        return "DriveOffline/\(url.lastPathComponent)"
+        guard let filename = offlineFilenamesByID[fileId] else { return nil }
+        return "DriveOffline/\(filename)"
     }
 
     // MARK: - Media Download via Native URLSession

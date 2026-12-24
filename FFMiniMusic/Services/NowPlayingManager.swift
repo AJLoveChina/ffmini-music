@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import MediaPlayer
 import UIKit
 
@@ -14,7 +15,11 @@ final class NowPlayingManager {
     }
 
     private var isConfigured = false
-    private var artworkCache: [String: MPMediaItemArtwork] = [:]
+    private let artworkCache: NSCache<NSString, MPMediaItemArtwork> = {
+        let cache = NSCache<NSString, MPMediaItemArtwork>()
+        cache.countLimit = 30
+        return cache
+    }()
 
     func configureRemoteCommands(_ handlers: Handlers) {
         guard !isConfigured else { return }
@@ -95,18 +100,35 @@ final class NowPlayingManager {
     }
 
     private func loadArtwork(for track: Track) -> MPMediaItemArtwork? {
-        if let cached = artworkCache[track.id] {
+        let key = track.id as NSString
+        if let cached = artworkCache.object(forKey: key) {
             return cached
         }
         guard let url = track.resolvedArtworkURL,
-              let data = try? Data(contentsOf: url),
-              let image = UIImage(data: data),
+              let image = Self.downsampledImage(at: url, maxPixelSize: 600),
               image.size.width > 0,
               image.size.height > 0 else {
             return nil
         }
         let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-        artworkCache[track.id] = artwork
+        artworkCache.setObject(artwork, forKey: key)
         return artwork
+    }
+
+    private static func downsampledImage(at url: URL, maxPixelSize: Int) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
     }
 }

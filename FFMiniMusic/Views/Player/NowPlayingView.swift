@@ -5,17 +5,11 @@ struct NowPlayingView: View {
     @Environment(AudioPlayerService.self) private var player
     @Environment(\.dismiss) private var dismiss
 
-    @State private var isScrubbing = false
-    @State private var scrubTime: TimeInterval = 0
     @State private var isShowingQueue = false
 
     private let secondaryControlSize: CGFloat = 44
     private let skipControlSize: CGFloat = 48
     private let playControlSize: CGFloat = 68
-
-    private var displayedTime: TimeInterval {
-        isScrubbing ? scrubTime : player.currentTime
-    }
 
     var body: some View {
         NavigationStack {
@@ -73,7 +67,12 @@ struct NowPlayingView: View {
                         .padding(.horizontal, 24)
                     }
 
-                    scrubberSection
+                    NowPlayingScrubberView(
+                        timeline: player.timeline,
+                        isLoading: player.isLoading,
+                        loadingProgress: player.loadingProgress,
+                        onSeek: { player.seek(to: $0) }
+                    )
 
                     transportControlsSection
 
@@ -126,49 +125,6 @@ struct NowPlayingView: View {
                 UpNextQueueSheet()
             }
         }
-    }
-
-    private var scrubberSection: some View {
-        VStack(spacing: 6) {
-            if player.isLoading {
-                if let progress = player.loadingProgress, progress.isFinite {
-                    ProgressView(value: min(1.0, max(0.0, progress)))
-                        .tint(.accentColor)
-                    Text("Caching from Google Drive… \(Int((progress * 100).rounded()))%")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ProgressView()
-                    Text("Preparing audio…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                Slider(
-                    value: Binding(
-                        get: { displayedTime },
-                        set: { scrubTime = $0 }
-                    ),
-                    in: 0...max(player.duration, 1),
-                    onEditingChanged: { editing in
-                        isScrubbing = editing
-                        if !editing {
-                            player.seek(to: scrubTime)
-                        }
-                    }
-                )
-                .tint(.accentColor)
-
-                HStack {
-                    Text(Track.formatTime(displayedTime))
-                    Spacer()
-                    Text("-\(Track.formatTime(max(0, player.duration - displayedTime)))")
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 28)
     }
 
     private var transportControlsSection: some View {
@@ -249,6 +205,63 @@ struct NowPlayingView: View {
             .accessibilityLabel(player.queue.repeatMode.accessibilityLabel)
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct NowPlayingScrubberView: View {
+    let timeline: PlaybackTimeline
+    let isLoading: Bool
+    let loadingProgress: Double?
+    let onSeek: (TimeInterval) -> Void
+
+    @State private var isScrubbing = false
+    @State private var scrubTime: TimeInterval = 0
+
+    private var displayedTime: TimeInterval {
+        isScrubbing ? scrubTime : timeline.currentTime
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if isLoading {
+                if let progress = loadingProgress, progress.isFinite {
+                    ProgressView(value: min(1.0, max(0.0, progress)))
+                        .tint(.accentColor)
+                    Text("Caching from Google Drive… \(Int((progress * 100).rounded()))%")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ProgressView()
+                    Text("Preparing audio…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Slider(
+                    value: Binding(
+                        get: { displayedTime },
+                        set: { scrubTime = $0 }
+                    ),
+                    in: 0...max(timeline.duration, 1),
+                    onEditingChanged: { editing in
+                        isScrubbing = editing
+                        if !editing {
+                            onSeek(scrubTime)
+                        }
+                    }
+                )
+                .tint(.accentColor)
+
+                HStack {
+                    Text(Track.formatTime(displayedTime))
+                    Spacer()
+                    Text("-\(Track.formatTime(max(0, timeline.duration - displayedTime)))")
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 28)
     }
 }
 
