@@ -647,6 +647,541 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(timeline.currentTime, 11.0, accuracy: 0.001)
         XCTAssertEqual(timeline.duration, 245.0, accuracy: 0.001)
     }
+
+    // MARK: - Deleted Album & Google Drive Delete Tests
+
+    @MainActor
+    func testLocalTrackSoftDeleteRestoreAndPermanentDeletePersistence() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-deleted-local-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sampleAudio = tempDir.appendingPathComponent("Soft Delete Song.mp3")
+        try Data([0x49, 0x44, 0x33, 0x03, 0x00]).write(to: sampleAudio)
+
+        let library = LocalMusicLibraryService(baseDirectory: tempDir)
+        let summary = await library.importFiles(from: [sampleAudio])
+        XCTAssertEqual(summary.importedCount, 1)
+        let imported = try XCTUnwrap(library.tracks.first)
+        let localFileURL = try XCTUnwrap(imported.localRelativePath.map { tempDir.appendingPathComponent($0) })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: localFileURL.path))
+
+        // Soft delete moves track to Deleted album while keeping local audio file on disk.
+        library.moveToDeleted(imported)
+        XCTAssertTrue(library.tracks.isEmpty)
+        XCTAssertEqual(library.deletedTracks.count, 1)
+        XCTAssertTrue(library.isTrackDeleted(id: imported.id))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: localFileURL.path))
+
+        // Persistence across reload.
+        let reloaded = LocalMusicLibraryService(baseDirectory: tempDir)
+        XCTAssertTrue(reloaded.tracks.isEmpty)
+        XCTAssertEqual(reloaded.deletedTracks.count, 1)
+        XCTAssertEqual(reloaded.deletedTracks.first?.id, imported.id)
+
+        // Restore returns track to active library.
+        reloaded.restoreDeletedTrack(id: imported.id)
+        XCTAssertEqual(reloaded.tracks.count, 1)
+        XCTAssertTrue(reloaded.deletedTracks.isEmpty)
+        XCTAssertFalse(reloaded.isTrackDeleted(id: imported.id))
+
+        // Permanent delete removes both the record and the local file on disk.
+        reloaded.moveToDeleted(imported)
+        reloaded.permanentlyRemoveDeletedTrack(id: imported.id)
+        XCTAssertTrue(reloaded.deletedTracks.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: localFileURL.path))
+    }
+
+    @MainActor
+    func testGoogleDriveSoftDeleteHidesFromLibraryAndAlbumWithoutRemovingDriveItem() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-deleted-drive-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let library = LocalMusicLibraryService(baseDirectory: tempDir)
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let item1 = DriveItem(
+            id: "file-1",
+            name: "01 Keep Me.mp3",
+            mimeType: "audio/mpeg",
+            size: 3_000_000,
+            modifiedTime: fixedDate,
+            fileExtension: "mp3"
+        )
+        let item2 = DriveItem(
+            id: "file-2",
+            name: "02 Delete Me.mp3",
+            mimeType: "audio/mpeg",
+            size: 4_000_000,
+            modifiedTime: fixedDate,
+            fileExtension: "mp3"
+        )
+        let album = DriveAlbum(
+            id: "folder-1",
+            name: "Cloud Album",
+            items: [item1, item2],
+            dateAdded: fixedDate,
+            lastRefreshed: fixedDate
+        )
+
+        let track2 = item2.toTrack(albumName: album.name, dateAdded: fixedDate)
+        library.moveToDeleted(track2, driveItem: item2, sourceDriveAlbumID: album.id)
+
+        XCTAssertTrue(library.isDriveFileDeleted("file-2"))
+        XCTAssertEqual(album.activeTrackCount(excludingDriveFileIDs: library.deletedDriveFileIDs), 1)
+        XCTAssertEqual(album.activeItems(excludingDriveFileIDs: library.deletedDriveFileIDs).map(\.id), ["file-1"])
+
+        let combined = LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: [album],
+            deletedTrackIDs: library.deletedTrackIDs,
+            offlinePathProvider: { _ in nil }
+        )
+        XCTAssertEqual(combined.map(\.id), ["gdrive-file-1"])
+
+        // Restoring a cloud-only Drive track un-hides it without adding a bogus local track entry.
+        library.restoreDeletedTrack(id: track2.id)
+        XCTAssertFalse(library.isDriveFileDeleted("file-2"))
+        XCTAssertTrue(library.tracks.isEmpty)
+        let combinedAfterRestore = LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: [album],
+            deletedTrackIDs: library.deletedTrackIDs,
+            offlinePathProvider: { _ in nil }
+        )
+        XCTAssertEqual(combinedAfterRestore.map(\.id), ["gdrive-file-1", "gdrive-file-2"])
+    }
+
+    @MainActor
+    func testDriveDeleteRequestBuilderForTrashAndPermanentModes() throws {
+        let permanentReq = try GoogleDriveService.buildDeleteRequest(
+            fileId: "file-abc",
+            mode: .permanent,
+            accessToken: "test-token"
+        )
+        XCTAssertEqual(permanentReq.httpMethod, "DELETE")
+        XCTAssertEqual(permanentReq.value(forHTTPHeaderField: "Authorization"), "Bearer test-token")
+        XCTAssertTrue(permanentReq.url?.absoluteString.contains("/drive/v3/files/file-abc") == true)
+        XCTAssertTrue(permanentReq.url?.absoluteString.contains("supportsAllDrives=true") == true)
+        XCTAssertNil(permanentReq.httpBody)
+
+        let trashReq = try GoogleDriveService.buildDeleteRequest(
+            fileId: "file-abc",
+            mode: .moveToTrash,
+            accessToken: "test-token"
+        )
+        XCTAssertEqual(trashReq.httpMethod, "PATCH")
+        XCTAssertEqual(trashReq.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        let bodyString = trashReq.httpBody.flatMap { String(data: $0, encoding: .utf8) }
+        XCTAssertEqual(bodyString, "{\"trashed\":true}")
+    }
+
+    @MainActor
+    func testDriveBatchDeleteCleansUpSucceededAnd404AndRetainsFailures() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-drive-batch-del-\(UUID().uuidString)", isDirectory: true)
+        let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        MockDriveURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/file-ok") {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            } else if url.path.hasSuffix("/file-gone") {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            } else {
+                let errJSON = Data("{\"error\":{\"code\":403,\"message\":\"Insufficient Permission\"}}".utf8)
+                return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!, errJSON)
+            }
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let service = GoogleDriveService(
+            cacheDirectory: cacheDir,
+            documentsDirectory: tempDir,
+            session: mockSession,
+            accessTokenProvider: { "mock-access-token" }
+        )
+
+        let items = [
+            DriveItem(id: "file-ok", name: "ok.mp3", mimeType: "audio/mpeg", size: 100, modifiedTime: nil, fileExtension: "mp3"),
+            DriveItem(id: "file-gone", name: "gone.mp3", mimeType: "audio/mpeg", size: 100, modifiedTime: nil, fileExtension: "mp3"),
+            DriveItem(id: "file-denied", name: "denied.mp3", mimeType: "audio/mpeg", size: 100, modifiedTime: nil, fileExtension: "mp3")
+        ]
+        service.saveDriveAlbum(DriveAlbum(
+            id: "folder-1",
+            name: "Mix",
+            items: items,
+            dateAdded: Date(),
+            lastRefreshed: Date()
+        ))
+
+        // Seed cached files for all three to verify cleanup.
+        let okCache = cacheDir.appendingPathComponent("file-ok.mp3")
+        let deniedCache = cacheDir.appendingPathComponent("file-denied.mp3")
+        try Data([0x01]).write(to: okCache)
+        try Data([0x02]).write(to: deniedCache)
+        service.refreshStorageIndexes()
+        XCTAssertTrue(service.isCached(fileId: "file-ok"))
+        XCTAssertTrue(service.isCached(fileId: "file-denied"))
+
+        let result = await service.deleteFilesFromDrive(
+            fileIds: ["file-ok", "file-gone", "file-denied"],
+            mode: .permanent
+        )
+
+        XCTAssertEqual(result.deletedFileIDs, Set(["file-ok", "file-gone"]))
+        XCTAssertEqual(result.failures.count, 1)
+        XCTAssertEqual(result.failures.first?.fileId, "file-denied")
+        XCTAssertTrue(result.failures.first?.message.contains("Insufficient Permission") == true)
+
+        // Succeeded & 404 items removed from album and cache; failed item preserved.
+        XCTAssertEqual(service.driveAlbums.first?.items.map(\.id), ["file-denied"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: okCache.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: deniedCache.path))
+    }
+
+    func testPlaybackQueueRemoveTracksAdjustsIndexAndAdvancesWhenCurrentRemoved() {
+        let tracks = [
+            Track(id: "t1", title: "One", source: .localFile),
+            Track(id: "t2", title: "Two", source: .localFile),
+            Track(id: "t3", title: "Three", source: .localFile),
+            Track(id: "t4", title: "Four", source: .localFile)
+        ]
+
+        var queue = PlaybackQueue()
+        queue.setQueue(tracks, startingAt: "t3")
+        XCTAssertEqual(queue.currentIndex, 2)
+
+        // Removing a track before current preserves currentTrack.
+        let r1 = queue.removeTracks(ids: ["t1"])
+        XCTAssertFalse(r1.wasCurrentRemoved)
+        XCTAssertEqual(queue.currentTrack?.id, "t3")
+        XCTAssertEqual(queue.currentIndex, 1)
+
+        // Removing the current track advances to next track.
+        let r2 = queue.removeTracks(ids: ["t3"])
+        XCTAssertTrue(r2.wasCurrentRemoved)
+        XCTAssertEqual(r2.nextTrack?.id, "t4")
+        XCTAssertEqual(queue.currentTrack?.id, "t4")
+
+        // Removing all remaining tracks empties the queue cleanly.
+        let r3 = queue.removeTracks(ids: ["t2", "t4"])
+        XCTAssertTrue(r3.wasCurrentRemoved)
+        XCTAssertNil(r3.nextTrack)
+        XCTAssertNil(queue.currentTrack)
+        XCTAssertTrue(queue.activeTracks.isEmpty)
+    }
+
+    @MainActor
+    func testSeekHoldRejectsStalePeriodicTimestampsToPreventProgressBarFlash() {
+        // While seek is in flight, every periodic tick is ignored so the bar never snaps back.
+        XCTAssertFalse(
+            AudioPlayerService.shouldAcceptObservedTime(
+                10.0,
+                isSeekInFlight: true,
+                postSeekTarget: 120.0,
+                postSeekHoldRemaining: true
+            )
+        )
+        XCTAssertFalse(
+            AudioPlayerService.shouldAcceptObservedTime(
+                120.0,
+                isSeekInFlight: true,
+                postSeekTarget: 120.0,
+                postSeekHoldRemaining: true
+            )
+        )
+
+        // Immediately after seek finishes, stale pre-seek ticks (forward or backward) are rejected.
+        XCTAssertFalse(
+            AudioPlayerService.shouldAcceptObservedTime(
+                30.2,
+                isSeekInFlight: false,
+                postSeekTarget: 31.0,
+                postSeekHoldRemaining: true
+            )
+        )
+        XCTAssertFalse(
+            AudioPlayerService.shouldAcceptObservedTime(
+                60.2,
+                isSeekInFlight: false,
+                postSeekTarget: 59.0,
+                postSeekHoldRemaining: true
+            )
+        )
+
+        // Ticks near the new seek target are accepted smoothly right away.
+        XCTAssertTrue(
+            AudioPlayerService.shouldAcceptObservedTime(
+                120.15,
+                isSeekInFlight: false,
+                postSeekTarget: 120.0,
+                postSeekHoldRemaining: true
+            )
+        )
+
+        // Once the brief hold window expires, any valid observed time is accepted again.
+        XCTAssertTrue(
+            AudioPlayerService.shouldAcceptObservedTime(
+                118.0,
+                isSeekInFlight: false,
+                postSeekTarget: 120.0,
+                postSeekHoldRemaining: false
+            )
+        )
+    }
+
+    // MARK: - Clean Track List & Go to Album Tests
+
+    func testTrackListSubtitleStripsGoogleDrivePlaceholderAndAvoidsSourceFallback() {
+        let legacyDriveTrack = Track(
+            id: "gdrive-1",
+            title: "Night Drive",
+            artist: "Google Drive",
+            album: "Road Trip",
+            source: .googleDrive,
+            driveFileId: "1"
+        )
+        XCTAssertEqual(legacyDriveTrack.cleanedArtist, "")
+        XCTAssertEqual(legacyDriveTrack.listSubtitle(includeAlbum: true), "Road Trip")
+        XCTAssertNil(legacyDriveTrack.listSubtitle(includeAlbum: false))
+
+        let bareDriveTrack = Track(
+            id: "gdrive-2",
+            title: "Loose Cloud Track",
+            artist: "Google Drive",
+            album: "",
+            source: .googleDrive,
+            driveFileId: "2"
+        )
+        XCTAssertNil(bareDriveTrack.listSubtitle(includeAlbum: true))
+
+        let taggedDriveTrack = Track(
+            id: "gdrive-3",
+            title: "Sunny Day",
+            artist: "Jay Chou",
+            album: "Yeh Hui-Mei",
+            source: .googleDrive,
+            driveFileId: "3"
+        )
+        XCTAssertEqual(taggedDriveTrack.listSubtitle(includeAlbum: true), "Jay Chou · Yeh Hui-Mei")
+        XCTAssertEqual(taggedDriveTrack.listSubtitle(includeAlbum: false), "Jay Chou")
+
+        let bareLocalTrack = Track(
+            id: "local-1",
+            title: "Voice Memo",
+            artist: "",
+            album: "",
+            source: .localFile
+        )
+        XCTAssertNil(bareLocalTrack.listSubtitle(includeAlbum: true))
+    }
+
+    func testLibraryAlbumDestinationResolutionForLocalAndDriveTracks() {
+        let driveItem = DriveItem(
+            id: "file-99",
+            name: "Track.mp3",
+            mimeType: "audio/mpeg",
+            size: 1024,
+            modifiedTime: nil,
+            fileExtension: "mp3"
+        )
+        let driveAlbum = DriveAlbum(
+            id: "folder-99",
+            name: "Chill Mix",
+            items: [driveItem],
+            dateAdded: Date(),
+            lastRefreshed: Date()
+        )
+
+        let driveTrack = driveItem.toTrack(albumName: "Chill Mix")
+        XCTAssertEqual(driveTrack.artist, "")
+        XCTAssertEqual(
+            LibraryAlbumDestination.resolve(for: driveTrack, driveAlbums: [driveAlbum]),
+            .driveAlbum(id: "folder-99")
+        )
+
+        let localNamed = Track(id: "l1", title: "Song", album: "Favorites", source: .localFile)
+        XCTAssertEqual(
+            LibraryAlbumDestination.resolve(for: localNamed, driveAlbums: [driveAlbum]),
+            .localAlbum(id: "local-album-favorites")
+        )
+
+        let localUnnamed = Track(id: "l2", title: "Loose", album: "", source: .localFile)
+        XCTAssertEqual(
+            LibraryAlbumDestination.resolve(for: localUnnamed, driveAlbums: [driveAlbum]),
+            .localAlbum(id: "local-album-local phone music")
+        )
+    }
+
+    // MARK: - Minimal Scope (drive.file) & Google Picker Tests
+
+    @MainActor
+    func testGoogleAuthUsesOnlyMinimalDriveFileScope() {
+        XCTAssertEqual(
+            GoogleAuthService.requiredDriveScopes,
+            ["https://www.googleapis.com/auth/drive.file"]
+        )
+    }
+
+    func testAppConfigExtractsGoogleAppIDAndValidatesPickerAPIKey() {
+        XCTAssertEqual(
+            AppConfig.appID(for: "123456789012-abc123.apps.googleusercontent.com"),
+            "123456789012"
+        )
+        XCTAssertEqual(AppConfig.appID(for: "YOUR_IOS_CLIENT_ID.apps.googleusercontent.com"), "")
+
+        XCTAssertFalse(AppConfig.isValidPickerAPIKey(""))
+        XCTAssertFalse(AppConfig.isValidPickerAPIKey("YOUR_GOOGLE_PICKER_API_KEY"))
+        XCTAssertFalse(AppConfig.isValidPickerAPIKey("$(GOOGLE_PICKER_API_KEY)"))
+        XCTAssertTrue(AppConfig.isValidPickerAPIKey("AIzaSyValidPickerKey123456"))
+
+        let config = AppConfig(
+            googleClientID: "123456789012-abc.apps.googleusercontent.com",
+            googleReversedClientID: "com.googleusercontent.apps.123456789012-abc",
+            googlePickerAPIKey: "AIzaSyValidPickerKey123456"
+        )
+        XCTAssertEqual(config.googleAppID, "123456789012")
+        XCTAssertTrue(config.isGooglePickerConfigured)
+    }
+
+    @MainActor
+    func testParsePickedDocumentsFiltersAudioAndBuildsPickerHTML() {
+        let raw: [[String: Any]] = [
+            [
+                "id": "audio-1",
+                "name": "01 Sunrise.flac",
+                "mimeType": "audio/flac",
+                "sizeBytes": NSNumber(value: 24_500_000),
+                "lastEditedUtc": NSNumber(value: 1_700_000_000_000.0),
+                "parentId": "folder-xyz"
+            ],
+            [
+                "id": "audio-1", // Duplicate ID should be ignored
+                "name": "01 Sunrise.flac",
+                "mimeType": "audio/flac"
+            ],
+            [
+                "id": "doc-1",
+                "name": "Lyrics.pdf",
+                "mimeType": "application/pdf",
+                "sizeBytes": NSNumber(value: 1024)
+            ],
+            [
+                "id": "audio-2",
+                "name": "02 Moonlight.m4a",
+                "mimeType": "application/octet-stream",
+                "sizeBytes": NSNumber(value: 8_100_000)
+            ]
+        ]
+
+        let parsed = GoogleDriveService.parsePickedDocuments(raw)
+        XCTAssertEqual(parsed.audioItems.map(\.id), ["audio-1", "audio-2"])
+        XCTAssertEqual(parsed.audioItems[0].size, 24_500_000)
+        XCTAssertEqual(parsed.audioItems[1].inferredExtension, "m4a")
+        XCTAssertEqual(parsed.skippedNonAudioCount, 1)
+        XCTAssertEqual(parsed.firstParentID, "folder-xyz")
+
+        let html = GoogleDriveService.buildPickerHTML(
+            apiKey: "AIzaKey",
+            appId: "123456789012",
+            oauthToken: "tok-123",
+            origin: "https://localhost"
+        )
+        XCTAssertTrue(html.contains("\"apiKey\":\"AIzaKey\""))
+        XCTAssertTrue(html.contains("\"appId\":\"123456789012\""))
+        XCTAssertTrue(html.contains("\"oauthToken\":\"tok-123\""))
+        XCTAssertTrue(html.contains("MULTISELECT_ENABLED"))
+        XCTAssertTrue(html.contains("setIncludeFolders(true)"))
+    }
+
+    @MainActor
+    func testDriveFileAlbumAddMergeAndPerFileRefreshPrunesTrashedAnd404() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-picker-album-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        MockDriveURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/f1") {
+                let json = Data("""
+                {"id":"f1","name":"01 Renamed.mp3","mimeType":"audio/mpeg","size":"5000000","trashed":false}
+                """.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
+            } else if url.path.hasSuffix("/f2") {
+                let json = Data("""
+                {"id":"f2","name":"02 Trashed.mp3","mimeType":"audio/mpeg","size":"4000000","trashed":true}
+                """.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
+            } else {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let service = GoogleDriveService(
+            cacheDirectory: tempDir.appendingPathComponent("cache"),
+            documentsDirectory: tempDir,
+            session: mockSession,
+            accessTokenProvider: { "mock-token" }
+        )
+
+        let item1 = DriveItem(id: "f1", name: "01 Old.mp3", mimeType: "audio/mpeg", size: 5_000_000, modifiedTime: Date(), fileExtension: "mp3")
+        let item2 = DriveItem(id: "f2", name: "02 Trashed.mp3", mimeType: "audio/mpeg", size: 4_000_000, modifiedTime: Date(), fileExtension: "mp3")
+        let item3 = DriveItem(id: "f3", name: "03 Deleted.mp3", mimeType: "audio/mpeg", size: 3_000_000, modifiedTime: Date(), fileExtension: "mp3")
+
+        let created = await service.addPickedFiles([item1, item2], albumName: "Picked Mix")
+        XCTAssertEqual(created.name, "Picked Mix")
+        XCTAssertEqual(created.items.map(\.id), ["f1", "f2"])
+
+        // Merging into existing album deduplicates f1 and appends f3.
+        let merged = await service.addPickedFiles([item1, item3], albumName: "Picked Mix", existingAlbumID: created.id)
+        XCTAssertEqual(merged.id, created.id)
+        XCTAssertEqual(merged.items.map(\.id), ["f1", "f2", "f3"])
+
+        // Refresh under drive.file updates f1's name and prunes trashed f2 and 404 f3.
+        let refreshed = try await service.refreshDriveAlbum(id: created.id)
+        XCTAssertEqual(refreshed.items.map(\.id), ["f1"])
+        XCTAssertEqual(refreshed.items.first?.displayTitle, "01 Renamed")
+    }
+}
+
+private final class MockDriveURLProtocol: URLProtocol {
+    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }
 
 private final class MockDriveAudioResolver: DriveAudioResolving {

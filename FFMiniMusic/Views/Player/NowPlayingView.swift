@@ -240,13 +240,24 @@ private struct NowPlayingScrubberView: View {
                 Slider(
                     value: Binding(
                         get: { displayedTime },
-                        set: { scrubTime = $0 }
+                        set: { newValue in
+                            scrubTime = newValue
+                            if !isScrubbing {
+                                isScrubbing = true
+                            }
+                        }
                     ),
                     in: 0...max(timeline.duration, 1),
                     onEditingChanged: { editing in
-                        isScrubbing = editing
-                        if !editing {
-                            onSeek(scrubTime)
+                        if editing {
+                            if !isScrubbing {
+                                scrubTime = timeline.currentTime
+                                isScrubbing = true
+                            }
+                        } else {
+                            let target = scrubTime
+                            onSeek(target)
+                            isScrubbing = false
                         }
                     }
                 )

@@ -22,6 +22,13 @@ struct LocalAlbum: Identifiable, Hashable, Sendable {
         Track.formatTime(totalDuration)
     }
 
+    static func albumID(for track: Track) -> String? {
+        guard track.source == .localFile || track.source == .appleMusic else { return nil }
+        let trimmed = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let albumName = trimmed.isEmpty ? "Local Phone Music" : trimmed
+        return "local-album-\(albumName.lowercased())"
+    }
+
     static func grouped(from tracks: [Track]) -> [LocalAlbum] {
         let localTracks = tracks.filter { $0.source == .localFile || $0.source == .appleMusic }
         guard !localTracks.isEmpty else { return [] }
@@ -101,8 +108,30 @@ struct DriveAlbum: Identifiable, Codable, Hashable, Sendable {
         return ByteCountFormatter.string(fromByteCount: totalSizeBytes, countStyle: .file)
     }
 
-    func toTracks(offlinePathProvider: (String) -> String?) -> [Track] {
-        items.map { item in
+    func activeItems(excludingDriveFileIDs deletedFileIDs: Set<String>) -> [DriveItem] {
+        guard !deletedFileIDs.isEmpty else { return items }
+        return items.filter { !deletedFileIDs.contains($0.id) }
+    }
+
+    func activeTrackCount(excludingDriveFileIDs deletedFileIDs: Set<String>) -> Int {
+        activeItems(excludingDriveFileIDs: deletedFileIDs).count
+    }
+
+    func activeTotalSizeBytes(excludingDriveFileIDs deletedFileIDs: Set<String>) -> Int64 {
+        activeItems(excludingDriveFileIDs: deletedFileIDs).reduce(0) { $0 + ($1.size ?? 0) }
+    }
+
+    func formattedActiveTotalSize(excludingDriveFileIDs deletedFileIDs: Set<String>) -> String? {
+        let total = activeTotalSizeBytes(excludingDriveFileIDs: deletedFileIDs)
+        guard total > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    }
+
+    func toTracks(
+        excludingDriveFileIDs deletedFileIDs: Set<String> = [],
+        offlinePathProvider: (String) -> String?
+    ) -> [Track] {
+        activeItems(excludingDriveFileIDs: deletedFileIDs).map { item in
             item.toTrack(
                 albumName: name,
                 offlineRelativePath: offlinePathProvider(item.id),
@@ -112,14 +141,62 @@ struct DriveAlbum: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+struct DeletedTrack: Identifiable, Codable, Hashable, Sendable {
+    var id: String { track.id }
+    var track: Track
+    let deletedAt: Date
+    /// Preserved Google Drive item metadata when the track originated from Google Drive.
+    let driveItem: DriveItem?
+    /// Original Google Drive album folder ID if known.
+    let sourceDriveAlbumID: String?
+    /// Whether this track lived in `LocalMusicLibraryService.tracks` (local import, Apple Music, or offline Drive).
+    let wasInLocalLibrary: Bool
+
+    var isGoogleDrive: Bool {
+        track.source == .googleDrive && !(track.driveFileId ?? "").isEmpty
+    }
+
+    var driveFileId: String? {
+        guard let id = track.driveFileId, !id.isEmpty else { return nil }
+        return id
+    }
+}
+
+enum LibraryAlbumDestination: Hashable, Sendable {
+    case localAlbum(id: String)
+    case driveAlbum(id: String)
+
+    static func resolve(for track: Track, driveAlbums: [DriveAlbum]) -> LibraryAlbumDestination? {
+        switch track.source {
+        case .localFile, .appleMusic:
+            guard let id = LocalAlbum.albumID(for: track) else { return nil }
+            return .localAlbum(id: id)
+
+        case .googleDrive:
+            if let fileId = track.driveFileId, !fileId.isEmpty,
+               let album = driveAlbums.first(where: { album in album.items.contains(where: { $0.id == fileId }) }) {
+                return .driveAlbum(id: album.id)
+            }
+            let albumName = track.cleanedAlbum
+            if !albumName.isEmpty,
+               let album = driveAlbums.first(where: { $0.name.caseInsensitiveCompare(albumName) == .orderedSame }) {
+                return .driveAlbum(id: album.id)
+            }
+            return nil
+        }
+    }
+}
+
 enum LibraryTrackCatalog {
     /// Combines persisted local/offline library tracks with all tracks from added Google Drive albums,
     /// including cloud-only tracks that have not been downloaded yet.
     /// When a Google Drive track has already been downloaded offline into `localTracks`, the richer
     /// offline entry (with extracted metadata, duration, and artwork) is kept and deduplicated by ID.
+    /// Tracks whose IDs appear in `deletedTrackIDs` are excluded (they live in the Deleted album).
     static func combinedTracks(
         localTracks: [Track],
         driveAlbums: [DriveAlbum],
+        deletedTrackIDs: Set<String> = [],
         offlinePathProvider: (String) -> String?
     ) -> [Track] {
         var albumNameByTrackID: [String: String] = [:]
@@ -137,6 +214,7 @@ enum LibraryTrackCatalog {
         var seenIDs = Set<String>()
 
         for var track in localTracks {
+            guard !deletedTrackIDs.contains(track.id) else { continue }
             if track.source == .googleDrive,
                track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let fallbackAlbum = albumNameByTrackID[track.id] {
@@ -149,6 +227,7 @@ enum LibraryTrackCatalog {
 
         for album in driveAlbums {
             for track in album.toTracks(offlinePathProvider: offlinePathProvider) {
+                guard !deletedTrackIDs.contains(track.id) else { continue }
                 if seenIDs.insert(track.id).inserted {
                     result.append(track)
                 }

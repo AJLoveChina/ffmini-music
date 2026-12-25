@@ -28,19 +28,21 @@ struct LocalAlbumDetailView: View {
                                 isCurrentTrack: player.currentTrack?.id == track.id,
                                 isPlaying: player.isPlaying,
                                 isLoading: player.isLoading && player.currentTrack?.id == track.id,
+                                showAlbumInSubtitle: false,
+                                deleteLabel: "Delete",
                                 onDelete: {
-                                    library.removeTrack(track)
+                                    moveTrackToDeleted(track)
                                 }
                             )
                         }
                         .buttonStyle(.plain)
-                        .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
+                        .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
                         .listRowSeparatorTint(Color.primary.opacity(0.08))
-                        .alignmentGuide(.listRowSeparatorLeading) { _ in 76 }
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in 44 }
                         .listRowBackground(Color.clear)
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {
-                                library.removeTrack(track)
+                                moveTrackToDeleted(track)
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -124,5 +126,12 @@ struct LocalAlbumDetailView: View {
             }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private func moveTrackToDeleted(_ track: Track) {
+        withAnimation(.snappy) {
+            library.moveToDeleted(track)
+        }
+        player.removeTrackFromQueue(id: track.id)
     }
 }

@@ -45,9 +45,10 @@ struct DriveFileListResponse: Decodable, Sendable {
         let size: Int64?
         let modifiedTime: String?
         let fileExtension: String?
+        let trashed: Bool?
 
         private enum CodingKeys: String, CodingKey {
-            case id, name, mimeType, size, modifiedTime, fileExtension
+            case id, name, mimeType, size, modifiedTime, fileExtension, trashed
         }
 
         init(from decoder: Decoder) throws {
@@ -57,6 +58,7 @@ struct DriveFileListResponse: Decodable, Sendable {
             self.mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType)
             self.modifiedTime = try container.decodeIfPresent(String.self, forKey: .modifiedTime)
             self.fileExtension = try container.decodeIfPresent(String.self, forKey: .fileExtension)
+            self.trashed = try container.decodeIfPresent(Bool.self, forKey: .trashed)
 
             if let intVal = try? container.decodeIfPresent(Int64.self, forKey: .size) {
                 self.size = intVal
@@ -66,32 +68,33 @@ struct DriveFileListResponse: Decodable, Sendable {
                 self.size = nil
             }
         }
+
+        func toDriveItem() -> DriveItem? {
+            guard let id, let name, let mimeType else { return nil }
+            let fractionalFormatter = ISO8601DateFormatter()
+            fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let standardFormatter = ISO8601DateFormatter()
+            standardFormatter.formatOptions = [.withInternetDateTime]
+            let parsedDate: Date? = modifiedTime.flatMap {
+                fractionalFormatter.date(from: $0) ?? standardFormatter.date(from: $0)
+            }
+            return DriveItem(
+                id: id,
+                name: name,
+                mimeType: mimeType,
+                size: size,
+                modifiedTime: parsedDate,
+                fileExtension: fileExtension
+            )
+        }
     }
 
     let nextPageToken: String?
     let files: [RawFile]?
 
     func toDriveItems(includeFolders: Bool) -> [DriveItem] {
-        let fractionalFormatter = ISO8601DateFormatter()
-        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let standardFormatter = ISO8601DateFormatter()
-        standardFormatter.formatOptions = [.withInternetDateTime]
-
         return (files ?? []).compactMap { file in
-            guard let id = file.id, let name = file.name, let mimeType = file.mimeType else {
-                return nil
-            }
-            let parsedDate: Date? = file.modifiedTime.flatMap {
-                fractionalFormatter.date(from: $0) ?? standardFormatter.date(from: $0)
-            }
-            let item = DriveItem(
-                id: id,
-                name: name,
-                mimeType: mimeType,
-                size: file.size,
-                modifiedTime: parsedDate,
-                fileExtension: file.fileExtension
-            )
+            guard let item = file.toDriveItem() else { return nil }
             if item.isFolder {
                 return includeFolders ? item : nil
             }
@@ -189,6 +192,18 @@ private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, 
     }
 }
 
+enum DriveDeletionMode: Sendable {
+    /// Moves the file into Google Drive's Trash (recoverable in Google Drive for 30 days).
+    case moveToTrash
+    /// Permanently deletes the file from Google Drive immediately (cannot be undone).
+    case permanent
+}
+
+struct DriveBatchDeleteResult: Sendable {
+    var deletedFileIDs: Set<String> = []
+    var failures: [(fileId: String, message: String)] = []
+}
+
 @MainActor
 @Observable
 final class GoogleDriveService: DriveAudioResolving {
@@ -202,6 +217,7 @@ final class GoogleDriveService: DriveAudioResolving {
 
     private var activeDownloadTokens: [String: UUID] = [:]
     private var currentUser: GIDGoogleUser?
+    private let accessTokenProvider: (@MainActor () async throws -> String)?
     private let session: URLSession
     private let fileManager = FileManager.default
     private let cacheDirectory: URL
@@ -218,7 +234,8 @@ final class GoogleDriveService: DriveAudioResolving {
         cacheDirectory: URL? = nil,
         documentsDirectory: URL = Track.documentsDirectory,
         libraryService: LocalMusicLibraryService? = nil,
-        session: URLSession = .shared
+        session: URLSession = .shared,
+        accessTokenProvider: (@MainActor () async throws -> String)? = nil
     ) {
         let defaultCacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         self.cacheDirectory = cacheDirectory ?? defaultCacheRoot.appendingPathComponent("DriveAudioCache", isDirectory: true)
@@ -226,6 +243,7 @@ final class GoogleDriveService: DriveAudioResolving {
         self.offlineDirectory = documentsDirectory.appendingPathComponent("DriveOffline", isDirectory: true)
         self.libraryService = libraryService
         self.session = session
+        self.accessTokenProvider = accessTokenProvider
 
         ensureDirectoriesExist()
         refreshStorageIndexes()
@@ -329,6 +347,81 @@ final class GoogleDriveService: DriveAudioResolving {
         return nil
     }
 
+    func driveItemDetails(forFileID fileId: String) -> (item: DriveItem, albumID: String, albumName: String)? {
+        for album in driveAlbums {
+            if let item = album.items.first(where: { $0.id == fileId }) {
+                return (item, album.id, album.name)
+            }
+        }
+        return nil
+    }
+
+    /// Refreshes the user's OAuth token for passing into Google Picker (`drive.file` scope).
+    func validAccessTokenForPicker() async throws -> String {
+        try await validAccessToken()
+    }
+
+    /// Best-effort folder name lookup (only succeeds if the folder itself is accessible under `drive.file`).
+    func tryFetchFolderName(folderID: String) async -> String? {
+        guard !folderID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return try? await fetchFolderName(folderID: folderID)
+    }
+
+    /// Saves or merges audio files selected via Google Picker into a Drive album.
+    /// Enriches missing metadata (exact file size, modified date, extension) using the newly granted `drive.file` access.
+    @discardableResult
+    func addPickedFiles(
+        _ items: [DriveItem],
+        albumName: String,
+        existingAlbumID: String? = nil
+    ) async -> DriveAlbum {
+        let audioItems = items.filter(\.isAudio)
+        var enriched: [DriveItem] = []
+        enriched.reserveCapacity(audioItems.count)
+
+        for item in audioItems {
+            if item.size == nil || item.size == 0 || item.modifiedTime == nil {
+                if let fetched = try? await fetchFileMetadata(fileId: item.id),
+                   fetched.trashed != true,
+                   let fresh = fetched.toDriveItem() {
+                    enriched.append(fresh)
+                    continue
+                }
+            }
+            enriched.append(item)
+        }
+
+        let now = Date()
+        let cleanedName = CJKTextDecoder.repairMojibakeIfNeeded(
+            albumName.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        let resolvedName = cleanedName.isEmpty ? "Google Drive Music" : cleanedName
+
+        if let existingAlbumID,
+           let idx = driveAlbums.firstIndex(where: { $0.id == existingAlbumID }) {
+            var updated = driveAlbums[idx]
+            var seen = Set(updated.items.map(\.id))
+            for item in enriched where seen.insert(item.id).inserted {
+                updated.items.append(item)
+            }
+            updated.lastRefreshed = now
+            saveDriveAlbum(updated)
+            return updated
+        }
+
+        var seen = Set<String>()
+        let uniqueItems = enriched.filter { seen.insert($0.id).inserted }
+        let album = DriveAlbum(
+            id: "picker-\(UUID().uuidString)",
+            name: resolvedName,
+            items: uniqueItems,
+            dateAdded: now,
+            lastRefreshed: now
+        )
+        saveDriveAlbum(album)
+        return album
+    }
+
     @discardableResult
     func addDriveAlbum(folder: DriveFolderCrumb) async throws -> DriveAlbum {
         refreshingAlbumIDs.insert(folder.id)
@@ -348,6 +441,9 @@ final class GoogleDriveService: DriveAudioResolving {
         return album
     }
 
+    /// Refreshes a Drive album safely under minimal `drive.file` permissions by checking each
+    /// tracked audio file directly (updating renamed/resized files and pruning files that were
+    /// trashed or deleted on Google Drive, without wiping picked tracks).
     @discardableResult
     func refreshDriveAlbum(id: String) async throws -> DriveAlbum {
         guard let existing = driveAlbums.first(where: { $0.id == id }) else {
@@ -357,17 +453,285 @@ final class GoogleDriveService: DriveAudioResolving {
         refreshingAlbumIDs.insert(id)
         defer { refreshingAlbumIDs.remove(id) }
 
-        async let fetchedName = fetchFolderName(folderID: id)
-        let audioItems = try await listAllAudioFiles(inFolder: id)
-        let resolvedName = (try? await fetchedName) ?? existing.name
+        var refreshedItems: [DriveItem] = []
+        refreshedItems.reserveCapacity(existing.items.count)
+        var succeededCount = 0
+        var lastError: Error?
+
+        for item in existing.items {
+            do {
+                let raw = try await fetchFileMetadata(fileId: item.id)
+                succeededCount += 1
+                if raw.trashed == true {
+                    continue
+                }
+                if let updatedItem = raw.toDriveItem() {
+                    refreshedItems.append(updatedItem)
+                } else {
+                    refreshedItems.append(item)
+                }
+            } catch let DriveError.apiError(statusCode, _) where statusCode == 404 {
+                // File was permanently deleted or unshared in Google Drive.
+                succeededCount += 1
+                continue
+            } catch {
+                lastError = error
+                refreshedItems.append(item)
+            }
+        }
+
+        if !existing.items.isEmpty && succeededCount == 0, let lastError {
+            throw lastError
+        }
 
         var updated = existing
-        updated.name = CJKTextDecoder.repairMojibakeIfNeeded(resolvedName)
-        updated.items = audioItems
+        updated.items = refreshedItems
         updated.lastRefreshed = Date()
-
         saveDriveAlbum(updated)
         return updated
+    }
+
+    private func fetchFileMetadata(fileId: String) async throws -> DriveFileListResponse.RawFile {
+        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)") else {
+            throw DriveError.invalidRequestURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "fields", value: "id,name,mimeType,size,modifiedTime,fileExtension,trashed"),
+            URLQueryItem(name: "supportsAllDrives", value: "true")
+        ]
+        guard let url = components.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        let data = try await performAuthorizedDataRequest(url: url)
+        return try JSONDecoder().decode(DriveFileListResponse.RawFile.self, from: data)
+    }
+
+    // MARK: - Google Picker Payload & HTML Helpers
+
+    struct PickedDocumentsResult: Sendable {
+        let audioItems: [DriveItem]
+        let skippedNonAudioCount: Int
+        let firstParentID: String?
+    }
+
+    static func parsePickedDocuments(_ rawDocuments: [[String: Any]]) -> PickedDocumentsResult {
+        var audioItems: [DriveItem] = []
+        var skippedCount = 0
+        var firstParentID: String?
+        var seenIDs = Set<String>()
+
+        for doc in rawDocuments {
+            guard let id = doc["id"] as? String, !id.isEmpty,
+                  let name = doc["name"] as? String, !name.isEmpty else {
+                continue
+            }
+            guard seenIDs.insert(id).inserted else { continue }
+
+            let mimeType = (doc["mimeType"] as? String) ?? "application/octet-stream"
+            let size: Int64?
+            if let num = doc["sizeBytes"] as? NSNumber, num.int64Value > 0 {
+                size = num.int64Value
+            } else if let intVal = doc["sizeBytes"] as? Int64, intVal > 0 {
+                size = intVal
+            } else if let strVal = doc["sizeBytes"] as? String, let parsed = Int64(strVal), parsed > 0 {
+                size = parsed
+            } else {
+                size = nil
+            }
+
+            let modifiedTime: Date?
+            if let millis = doc["lastEditedUtc"] as? NSNumber, millis.doubleValue > 0 {
+                modifiedTime = Date(timeIntervalSince1970: millis.doubleValue / 1000.0)
+            } else if let millis = doc["lastEditedUtc"] as? Double, millis > 0 {
+                modifiedTime = Date(timeIntervalSince1970: millis / 1000.0)
+            } else {
+                modifiedTime = nil
+            }
+
+            if firstParentID == nil,
+               let parent = doc["parentId"] as? String,
+               !parent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                firstParentID = parent
+            }
+
+            let ext = (name as NSString).pathExtension
+            let item = DriveItem(
+                id: id,
+                name: name,
+                mimeType: mimeType,
+                size: size,
+                modifiedTime: modifiedTime,
+                fileExtension: ext.isEmpty ? nil : ext.lowercased()
+            )
+            if item.isAudio {
+                audioItems.append(item)
+            } else {
+                skippedCount += 1
+            }
+        }
+
+        return PickedDocumentsResult(
+            audioItems: audioItems,
+            skippedNonAudioCount: skippedCount,
+            firstParentID: firstParentID
+        )
+    }
+
+    static func buildPickerHTML(
+        apiKey: String,
+        appId: String,
+        oauthToken: String,
+        origin: String = "https://localhost"
+    ) -> String {
+        let configDict: [String: String] = [
+            "apiKey": apiKey,
+            "appId": appId,
+            "oauthToken": oauthToken,
+            "origin": origin
+        ]
+        let configJSON: String
+        if let data = try? JSONSerialization.data(withJSONObject: configDict, options: [.sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            configJSON = json
+        } else {
+            configJSON = "{}"
+        }
+
+        return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+          <style>
+            html, body {
+              margin: 0;
+              padding: 0;
+              width: 100%;
+              height: 100%;
+              overflow: hidden;
+              background: #ffffff;
+              font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            }
+            .picker-dialog,
+            .picker.modal-dialog {
+              position: fixed !important;
+              top: 0 !important;
+              left: 0 !important;
+              width: 100% !important;
+              height: 100% !important;
+              max-width: 100% !important;
+              max-height: 100% !important;
+              margin: 0 !important;
+              padding: 0 !important;
+              border: none !important;
+              box-shadow: none !important;
+              transform: none !important;
+            }
+            .picker-dialog-content,
+            .picker-dialog-frame {
+              width: 100% !important;
+              height: 100% !important;
+            }
+            .picker-dialog-bg {
+              display: none !important;
+            }
+            #status {
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              height: 100%;
+              color: #666;
+              font-size: 15px;
+              text-align: center;
+              padding: 24px;
+              box-sizing: border-box;
+            }
+          </style>
+        </head>
+        <body>
+          <div id="status">Loading Google Drive Picker…</div>
+          <script>
+            (function() {
+              const config = \(configJSON);
+
+              function post(payload) {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.drivePicker) {
+                  window.webkit.messageHandlers.drivePicker.postMessage(payload);
+                }
+              }
+
+              window.onApiLoad = function() {
+                gapi.load('picker', {
+                  callback: function() {
+                    try {
+                      const docsView = new google.picker.DocsView(google.picker.ViewId.DOCS)
+                        .setIncludeFolders(true)
+                        .setSelectFolderEnabled(false)
+                        .setMode(google.picker.DocsViewMode.LIST);
+
+                      const builder = new google.picker.PickerBuilder()
+                        .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
+                        .enableFeature(google.picker.Feature.SUPPORT_DRIVES)
+                        .setOAuthToken(config.oauthToken)
+                        .setDeveloperKey(config.apiKey)
+                        .setOrigin(config.origin)
+                        .addView(docsView)
+                        .setTitle('Select Music Files')
+                        .setCallback(function(data) {
+                          const action = data[google.picker.Response.ACTION];
+                          if (action === google.picker.Action.PICKED) {
+                            const docs = (data[google.picker.Response.DOCUMENTS] || []).map(function(doc) {
+                              return {
+                                id: doc[google.picker.Document.ID] || '',
+                                name: doc[google.picker.Document.NAME] || '',
+                                mimeType: doc[google.picker.Document.MIME_TYPE] || '',
+                                sizeBytes: doc[google.picker.Document.SIZE_BYTES] || 0,
+                                lastEditedUtc: doc[google.picker.Document.LAST_EDITED_UTC] || 0,
+                                parentId: doc[google.picker.Document.PARENT_ID] || ''
+                              };
+                            });
+                            post({ action: 'picked', documents: docs });
+                          } else if (action === google.picker.Action.CANCEL) {
+                            post({ action: 'cancel' });
+                          }
+                        });
+
+                      if (config.appId) {
+                        builder.setAppId(config.appId);
+                      }
+
+                      const picker = builder.build();
+                      document.getElementById('status').style.display = 'none';
+                      picker.setVisible(true);
+                      post({ action: 'loaded' });
+                    } catch (err) {
+                      document.getElementById('status').textContent = 'Failed to open Google Picker.';
+                      post({ action: 'error', message: String(err && err.message ? err.message : err) });
+                    }
+                  },
+                  onerror: function() {
+                    document.getElementById('status').textContent = 'Failed to load Google Picker API.';
+                    post({ action: 'error', message: 'Failed to load Google Picker API library.' });
+                  }
+                });
+              };
+
+              const script = document.createElement('script');
+              script.src = 'https://apis.google.com/js/api.js?onload=onApiLoad';
+              script.async = true;
+              script.onerror = function() {
+                document.getElementById('status').textContent = 'Unable to reach Google Picker.';
+                post({ action: 'error', message: 'Unable to load Google Picker script. Check your network connection.' });
+              };
+              document.body.appendChild(script);
+            })();
+          </script>
+        </body>
+        </html>
+        """
     }
 
     // MARK: - Browse & Search (Google Drive REST API v3 via URLSession)
@@ -543,7 +907,7 @@ final class GoogleDriveService: DriveAudioResolving {
 
         var track = item.toTrack(albumName: albumName, offlineRelativePath: "DriveOffline/\(filename)")
         track.title = metadata.title ?? item.displayTitle
-        track.artist = metadata.artist ?? "Google Drive"
+        track.artist = metadata.artist ?? ""
         track.album = metadata.album ?? albumName
         track.duration = metadata.duration
         track.artworkRelativePath = artworkPath
@@ -558,6 +922,132 @@ final class GoogleDriveService: DriveAudioResolving {
         }
         libraryService?.removeOfflineDriveTrack(driveFileId: fileId)
         refreshStorageIndexes()
+    }
+
+    // MARK: - Delete from Google Drive (Confirmed by User in Deleted Album)
+
+    static func buildDeleteRequest(
+        fileId: String,
+        mode: DriveDeletionMode,
+        accessToken: String
+    ) throws -> URLRequest {
+        guard !fileId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DriveError.missingFileID
+        }
+        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)") else {
+            throw DriveError.invalidRequestURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "supportsAllDrives", value: "true")
+        ]
+        guard let url = components.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 30
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        switch mode {
+        case .permanent:
+            request.httpMethod = "DELETE"
+        case .moveToTrash:
+            request.httpMethod = "PATCH"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data("{\"trashed\":true}".utf8)
+        }
+
+        return request
+    }
+
+    /// Deletes or trashes a single file on Google Drive via Drive REST API v3,
+    /// then cleans up its local offline/cached copy and removes it from saved Drive albums.
+    /// HTTP 404 is treated as already deleted on Google Drive so stale deleted items can be cleared.
+    func deleteFileFromDrive(fileId: String, mode: DriveDeletionMode) async throws {
+        try await performAuthorizedDeleteRequest(fileId: fileId, mode: mode, allowRetry: true)
+        cleanupLocalArtifactsForDeletedDriveFiles(Set([fileId]))
+    }
+
+    /// Deletes or trashes multiple files on Google Drive sequentially with progress reporting.
+    /// Succeeding files are cleaned up immediately even if another file fails.
+    func deleteFilesFromDrive(
+        fileIds: [String],
+        mode: DriveDeletionMode,
+        onProgress: (@MainActor (_ completed: Int, _ total: Int) -> Void)? = nil
+    ) async -> DriveBatchDeleteResult {
+        var result = DriveBatchDeleteResult()
+        let uniqueIDs = Array(NSOrderedSet(array: fileIds)) as? [String] ?? fileIds
+        let total = uniqueIDs.count
+
+        for (index, fileId) in uniqueIDs.enumerated() {
+            do {
+                try await performAuthorizedDeleteRequest(fileId: fileId, mode: mode, allowRetry: true)
+                result.deletedFileIDs.insert(fileId)
+            } catch {
+                result.failures.append((fileId: fileId, message: error.localizedDescription))
+            }
+            onProgress?(index + 1, total)
+        }
+
+        if !result.deletedFileIDs.isEmpty {
+            cleanupLocalArtifactsForDeletedDriveFiles(result.deletedFileIDs)
+        }
+
+        return result
+    }
+
+    private func cleanupLocalArtifactsForDeletedDriveFiles(_ fileIds: Set<String>) {
+        for fileId in fileIds {
+            if let offlineURL = existingFileURL(forFileID: fileId, in: offlineDirectory) {
+                try? fileManager.removeItem(at: offlineURL)
+            }
+            if let cachedURL = existingFileURL(forFileID: fileId, in: cacheDirectory) {
+                try? fileManager.removeItem(at: cachedURL)
+            }
+        }
+
+        var didModifyAlbums = false
+        for idx in driveAlbums.indices {
+            let beforeCount = driveAlbums[idx].items.count
+            driveAlbums[idx].items.removeAll { fileIds.contains($0.id) }
+            if driveAlbums[idx].items.count != beforeCount {
+                didModifyAlbums = true
+            }
+        }
+        if didModifyAlbums {
+            saveDriveAlbums()
+        }
+
+        refreshStorageIndexes()
+    }
+
+    private func performAuthorizedDeleteRequest(
+        fileId: String,
+        mode: DriveDeletionMode,
+        allowRetry: Bool
+    ) async throws {
+        let token = try await validAccessToken()
+        let request = try Self.buildDeleteRequest(fileId: fileId, mode: mode, accessToken: token)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw DriveError.invalidResponse
+        }
+
+        if http.statusCode == 401 && allowRetry {
+            try await performAuthorizedDeleteRequest(fileId: fileId, mode: mode, allowRetry: false)
+            return
+        }
+
+        // 2xx = deleted/trashed; 404 = file was already deleted outside the app.
+        if (200...299).contains(http.statusCode) || http.statusCode == 404 {
+            return
+        }
+
+        throw Self.parseAPIError(statusCode: http.statusCode, data: data)
     }
 
     func clearAudioCache() {
@@ -645,6 +1135,13 @@ final class GoogleDriveService: DriveAudioResolving {
     // MARK: - Authorized HTTP Helpers
 
     private func validAccessToken() async throws -> String {
+        if let accessTokenProvider {
+            let token = try await accessTokenProvider()
+            guard !token.isEmpty else {
+                throw DriveError.notSignedIn
+            }
+            return token
+        }
         guard let user = currentUser ?? GIDSignIn.sharedInstance.currentUser else {
             throw DriveError.notSignedIn
         }

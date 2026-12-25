@@ -86,6 +86,10 @@ final class AudioPlayerService {
     private var foregroundObserver: NSObjectProtocol?
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
+    private var seekGeneration: UInt64 = 0
+    private var isSeekInFlight = false
+    private var postSeekTarget: TimeInterval?
+    private var postSeekHoldDeadline: CFAbsoluteTime = 0
     private var wasPlayingBeforeInterruption = false
     private var isAppInForeground: Bool
     private var isAudioSessionConfigured = false
@@ -199,15 +203,56 @@ final class AudioPlayerService {
 
     func seek(to time: TimeInterval) {
         let clamped = max(0, min(time, max(timeline.duration, 0)))
+        seekGeneration &+= 1
+        let generation = seekGeneration
+        isSeekInFlight = true
+        postSeekTarget = clamped
+        postSeekHoldDeadline = CFAbsoluteTimeGetCurrent() + 0.5
         timeline.currentTime = clamped
+        syncNowPlaying()
+
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
-        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.timeline.currentTime = clamped
+                guard let self, self.seekGeneration == generation else { return }
+                self.isSeekInFlight = false
+                if finished {
+                    self.postSeekTarget = clamped
+                    self.postSeekHoldDeadline = CFAbsoluteTimeGetCurrent() + 0.45
+                    self.timeline.currentTime = clamped
+                } else {
+                    self.postSeekTarget = nil
+                    self.postSeekHoldDeadline = 0
+                    self.refreshTimelineSnapshot()
+                }
                 self.syncNowPlaying()
             }
         }
+    }
+
+    /// Rejects stale pre-seek AVPlayer periodic timestamps while a seek is in flight or immediately
+    /// after completion so the progress bar never flashes back to the old position on finger release.
+    static func shouldAcceptObservedTime(
+        _ observedSeconds: TimeInterval,
+        isSeekInFlight: Bool,
+        postSeekTarget: TimeInterval?,
+        postSeekHoldRemaining: Bool
+    ) -> Bool {
+        guard observedSeconds.isFinite, observedSeconds >= 0 else { return false }
+        if isSeekInFlight {
+            return false
+        }
+        if let target = postSeekTarget, postSeekHoldRemaining {
+            return observedSeconds >= (target - 0.2) && observedSeconds <= (target + 0.8)
+        }
+        return true
+    }
+
+    private func resetSeekTracking() {
+        seekGeneration &+= 1
+        isSeekInFlight = false
+        postSeekTarget = nil
+        postSeekHoldDeadline = 0
     }
 
     func toggleShuffle() {
@@ -216,6 +261,45 @@ final class AudioPlayerService {
 
     func cycleRepeatMode() {
         queue.repeatMode = queue.repeatMode.next()
+    }
+
+    func removeTrackFromQueue(id: String) {
+        removeTracksFromQueue(ids: [id])
+    }
+
+    func removeTracksFromQueue(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let wasPlayingOrLoading = isPlaying || isLoading
+        let result = queue.removeTracks(ids: ids)
+        guard result.wasCurrentRemoved else { return }
+
+        if let nextTrack = result.nextTrack {
+            if wasPlayingOrLoading {
+                startCurrentTrack()
+            } else {
+                loadTask?.cancel()
+                loadGeneration &+= 1
+                resetSeekTracking()
+                player.pause()
+                player.replaceCurrentItem(with: nil)
+                removeTimeObserver()
+                status = .idle
+                timeline.reset(duration: nextTrack.duration)
+                syncNowPlaying()
+                deactivateAudioSessionIfIdle()
+            }
+        } else {
+            loadTask?.cancel()
+            loadGeneration &+= 1
+            resetSeekTracking()
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            removeTimeObserver()
+            status = .idle
+            timeline.reset(duration: 0)
+            syncNowPlaying()
+            deactivateAudioSessionIfIdle()
+        }
     }
 
     /// Exposed so scene lifecycle changes or tests can drive foreground/background energy mode.
@@ -238,6 +322,7 @@ final class AudioPlayerService {
     private func startCurrentTrack() {
         loadTask?.cancel()
         loadGeneration &+= 1
+        resetSeekTracking()
         let generation = loadGeneration
         player.pause()
         removeTimeObserver()
@@ -455,8 +540,26 @@ final class AudioPlayerService {
                 guard let self else { return }
                 let seconds = CMTimeGetSeconds(time)
                 let dur = self.player.currentItem.map { CMTimeGetSeconds($0.duration) }
-                self.timeline.update(currentTime: seconds, duration: dur)
+                self.applyObservedTimeline(seconds: seconds, duration: dur)
             }
+        }
+    }
+
+    private func applyObservedTimeline(seconds: TimeInterval, duration dur: TimeInterval?) {
+        let holdRemaining = postSeekTarget != nil && CFAbsoluteTimeGetCurrent() < postSeekHoldDeadline
+        if Self.shouldAcceptObservedTime(
+            seconds,
+            isSeekInFlight: isSeekInFlight,
+            postSeekTarget: postSeekTarget,
+            postSeekHoldRemaining: holdRemaining
+        ) {
+            if postSeekTarget != nil {
+                postSeekTarget = nil
+                postSeekHoldDeadline = 0
+            }
+            timeline.update(currentTime: seconds, duration: dur)
+        } else {
+            timeline.update(currentTime: nil, duration: dur)
         }
     }
 
@@ -471,7 +574,7 @@ final class AudioPlayerService {
     private func refreshTimelineSnapshot() {
         let seconds = CMTimeGetSeconds(player.currentTime())
         let dur = player.currentItem.map { CMTimeGetSeconds($0.duration) }
-        timeline.update(currentTime: seconds, duration: dur)
+        applyObservedTimeline(seconds: seconds, duration: dur)
     }
 
     private func observeItemEnd(_ item: AVPlayerItem) {
@@ -588,8 +691,14 @@ final class AudioPlayerService {
     }
 
     private func syncNowPlaying() {
-        let elapsed = CMTimeGetSeconds(player.currentTime())
-        let safeElapsed = (elapsed.isFinite && elapsed >= 0) ? elapsed : timeline.currentTime
+        let isHoldingSeek = isSeekInFlight || (postSeekTarget != nil && CFAbsoluteTimeGetCurrent() < postSeekHoldDeadline)
+        let safeElapsed: TimeInterval
+        if isHoldingSeek {
+            safeElapsed = timeline.currentTime
+        } else {
+            let elapsed = CMTimeGetSeconds(player.currentTime())
+            safeElapsed = (elapsed.isFinite && elapsed >= 0) ? elapsed : timeline.currentTime
+        }
         nowPlaying.update(
             track: currentTrack,
             elapsedTime: safeElapsed,

@@ -28,9 +28,25 @@ struct AlbumsTabView: View {
     private var filteredDriveAlbums: [DriveAlbum] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return driveService.driveAlbums }
+        let deletedIDs = library.deletedDriveFileIDs
         return driveService.driveAlbums.filter { album in
             album.name.localizedCaseInsensitiveContains(query)
-                || album.items.contains { $0.displayTitle.localizedCaseInsensitiveContains(query) }
+                || album.activeItems(excludingDriveFileIDs: deletedIDs).contains {
+                    $0.displayTitle.localizedCaseInsensitiveContains(query)
+                }
+        }
+    }
+
+    private var shouldShowDeletedSection: Bool {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return true }
+        if "deleted".localizedCaseInsensitiveContains(query) {
+            return true
+        }
+        return library.deletedTracks.contains { entry in
+            entry.track.title.localizedCaseInsensitiveContains(query)
+                || entry.track.artist.localizedCaseInsensitiveContains(query)
+                || entry.track.album.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -40,6 +56,9 @@ struct AlbumsTabView: View {
                 LazyVStack(alignment: .leading, spacing: 28) {
                     localPhoneSection
                     googleDriveSection
+                    if shouldShowDeletedSection {
+                        deletedSection
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -69,6 +88,17 @@ struct AlbumsTabView: View {
             }
             .navigationDestination(for: String.self) { driveAlbumID in
                 DriveAlbumDetailView(albumID: driveAlbumID)
+            }
+            .navigationDestination(for: DeletedAlbumRoute.self) { _ in
+                DeletedAlbumDetailView()
+            }
+            .navigationDestination(for: LibraryAlbumDestination.self) { destination in
+                switch destination {
+                case .localAlbum(let albumID):
+                    LocalAlbumDetailView(albumID: albumID)
+                case .driveAlbum(let albumID):
+                    DriveAlbumDetailView(albumID: albumID)
+                }
             }
             .confirmationDialog(
                 "Remove Google Drive Album?",
@@ -198,6 +228,7 @@ struct AlbumsTabView: View {
                         NavigationLink(value: album.id) {
                             DriveAlbumCard(
                                 album: album,
+                                activeTrackCount: album.activeTrackCount(excludingDriveFileIDs: library.deletedDriveFileIDs),
                                 isRefreshing: driveService.isRefreshingAlbum(id: album.id),
                                 onRefresh: {
                                     Task { await refreshAlbum(album) }
@@ -227,6 +258,34 @@ struct AlbumsTabView: View {
         }
     }
 
+    // MARK: - Deleted Album Section
+
+    private var deletedSection: some View {
+        let totalDeleted = library.deletedTracks.count
+        let driveDeleted = library.deletedTracks.filter(\.isGoogleDrive).count
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Label("Deleted", systemImage: "trash")
+                    .font(.title3.bold())
+                Spacer()
+                if totalDeleted > 0 {
+                    Text("\(totalDeleted) \(totalDeleted == 1 ? "song" : "songs")")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            NavigationLink(value: DeletedAlbumRoute()) {
+                DeletedAlbumCard(
+                    totalCount: totalDeleted,
+                    driveCount: driveDeleted
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
     private var driveEmptyCTA: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
@@ -247,9 +306,9 @@ struct AlbumsTabView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Add a Google Drive Album")
+                    Text("Add Google Drive Music")
                         .font(.headline)
-                    Text("Select a folder from Google Drive — the folder name becomes your album name.")
+                    Text("Pick songs via Google Picker with minimal per-file access — FFMini Music never asks to view your entire Drive.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -260,8 +319,8 @@ struct AlbumsTabView: View {
             } label: {
                 Label(
                     googleAuth.isSignedIn && googleAuth.hasDriveScope
-                        ? "Select Folder from Google Drive"
-                        : "Connect Google Drive & Select Folder",
+                        ? "Select Music from Google Drive"
+                        : "Connect Google Drive & Select Music",
                     systemImage: "folder.badge.plus"
                 )
                 .font(.subheadline.weight(.semibold))
@@ -354,6 +413,7 @@ private struct LocalAlbumCard: View {
 
 private struct DriveAlbumCard: View {
     let album: DriveAlbum
+    let activeTrackCount: Int
     let isRefreshing: Bool
     let onRefresh: () -> Void
     let onRemove: () -> Void
@@ -428,7 +488,7 @@ private struct DriveAlbumCard: View {
                 HStack(spacing: 4) {
                     Image(systemName: "icloud")
                         .font(.caption2)
-                    Text("\(album.trackCount) \(album.trackCount == 1 ? "song" : "songs")")
+                    Text("\(activeTrackCount) \(activeTrackCount == 1 ? "song" : "songs")")
                         .lineLimit(1)
                 }
                 .font(.caption)
@@ -447,5 +507,65 @@ private struct DriveAlbumCard: View {
         ]
         let hash = abs(name.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) })
         return palettes[hash % palettes.count]
+    }
+}
+
+private struct DeletedAlbumCard: View {
+    let totalCount: Int
+    let driveCount: Int
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                LinearGradient(
+                    colors: [Color(red: 0.92, green: 0.26, blue: 0.32), Color(red: 0.96, green: 0.48, blue: 0.24)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                Image(systemName: "trash.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.94))
+            }
+            .frame(width: 56, height: 56)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Deleted")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+
+                Text(subtitleText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 8)
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(12)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
+    private var subtitleText: String {
+        if totalCount == 0 {
+            return "No deleted songs · Deleted tracks go here before being removed from Google Drive"
+        }
+        var parts = ["\(totalCount) \(totalCount == 1 ? "song" : "songs")"]
+        if driveCount > 0 {
+            parts.append("\(driveCount) on Google Drive")
+        }
+        return parts.joined(separator: " · ")
     }
 }

@@ -3,17 +3,23 @@ import SwiftUI
 struct DriveAlbumDetailView: View {
     let albumID: String
 
+    @Environment(LocalMusicLibraryService.self) private var library
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(GoogleDriveService.self) private var driveService
     @Environment(AudioPlayerService.self) private var player
     @Environment(\.dismiss) private var dismiss
 
     @State private var showRemoveConfirmation = false
+    @State private var isShowingAddSongsPicker = false
     @State private var noticeTitle = ""
     @State private var noticeMessage: String?
 
     private var album: DriveAlbum? {
         driveService.driveAlbums.first { $0.id == albumID }
+    }
+
+    private func activeItems(for album: DriveAlbum) -> [DriveItem] {
+        album.activeItems(excludingDriveFileIDs: library.deletedDriveFileIDs)
     }
 
     private var isRefreshing: Bool {
@@ -29,24 +35,27 @@ struct DriveAlbumDetailView: View {
                     .toolbar {
                         ToolbarItemGroup(placement: .topBarTrailing) {
                             Button {
-                                Task { await refreshAlbum() }
+                                isShowingAddSongsPicker = true
                             } label: {
-                                if isRefreshing {
-                                    ProgressView()
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                }
+                                Image(systemName: "plus")
                             }
-                            .disabled(isRefreshing)
-                            .accessibilityLabel("Refresh Album")
+                            .accessibilityLabel("Add Songs from Google Drive")
 
                             Menu {
+                                Button {
+                                    isShowingAddSongsPicker = true
+                                } label: {
+                                    Label("Add Songs from Drive", systemImage: "plus.circle")
+                                }
+
                                 Button {
                                     Task { await refreshAlbum() }
                                 } label: {
                                     Label("Refresh Tracks", systemImage: "arrow.clockwise")
                                 }
                                 .disabled(isRefreshing)
+
+                                Divider()
 
                                 Button(role: .destructive) {
                                     showRemoveConfirmation = true
@@ -58,6 +67,9 @@ struct DriveAlbumDetailView: View {
                             }
                             .accessibilityLabel("Album Actions")
                         }
+                    }
+                    .sheet(isPresented: $isShowingAddSongsPicker) {
+                        DriveFolderPickerSheet(targetAlbumID: album.id)
                     }
                     .refreshable {
                         await refreshAlbum()
@@ -95,8 +107,10 @@ struct DriveAlbumDetailView: View {
     }
 
     private func albumList(for album: DriveAlbum) -> some View {
-        List {
-            albumHeader(for: album)
+        let visibleItems = activeItems(for: album)
+
+        return List {
+            albumHeader(for: album, visibleItems: visibleItems)
                 .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 16, trailing: 16))
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
@@ -108,28 +122,38 @@ struct DriveAlbumDetailView: View {
                     .listRowBackground(Color.clear)
             }
 
-            if album.items.isEmpty {
+            if visibleItems.isEmpty {
                 ContentUnavailableView {
                     Label("No Audio Files Found", systemImage: "music.note")
                 } description: {
-                    Text("Add MP3, M4A, FLAC, or WAV files to \"\(album.name)\" in Google Drive, then tap Refresh.")
+                    if album.items.isEmpty {
+                        Text("Pick MP3, M4A, FLAC, or WAV files from Google Drive to add them to \"\(album.name)\".")
+                    } else {
+                        Text("All songs from this album have been moved to the Deleted album.")
+                    }
                 } actions: {
-                    Button("Refresh Now") {
-                        Task { await refreshAlbum() }
+                    Button("Add Songs from Drive") {
+                        isShowingAddSongsPicker = true
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(isRefreshing)
                 }
                 .padding(.vertical, 24)
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
             } else {
-                ForEach(album.items) { item in
+                ForEach(visibleItems) { item in
                     driveTrackRow(for: item, in: album)
-                        .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
+                        .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
                         .listRowSeparatorTint(Color.primary.opacity(0.08))
-                        .alignmentGuide(.listRowSeparatorLeading) { _ in 76 }
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in 44 }
                         .listRowBackground(Color.clear)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                moveDriveItemToDeleted(item, in: album)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
                 }
             }
         }
@@ -138,8 +162,11 @@ struct DriveAlbumDetailView: View {
         .background(Color(.systemBackground))
     }
 
-    private func albumHeader(for album: DriveAlbum) -> some View {
-        VStack(spacing: 16) {
+    private func albumHeader(for album: DriveAlbum, visibleItems: [DriveItem]) -> some View {
+        let trackCount = visibleItems.count
+        let formattedSize = album.formattedActiveTotalSize(excludingDriveFileIDs: library.deletedDriveFileIDs)
+
+        return VStack(spacing: 16) {
             ZStack {
                 LinearGradient(
                     colors: [Color(red: 0.16, green: 0.52, blue: 0.96), Color(red: 0.12, green: 0.74, blue: 0.70)],
@@ -172,8 +199,8 @@ struct DriveAlbumDetailView: View {
                 HStack(spacing: 6) {
                     Label("Google Drive", systemImage: "icloud")
                     Text("·")
-                    Text("\(album.trackCount) \(album.trackCount == 1 ? "Song" : "Songs")")
-                    if let sizeText = album.formattedTotalSize {
+                    Text("\(trackCount) \(trackCount == 1 ? "Song" : "Songs")")
+                    if let sizeText = formattedSize {
                         Text("·")
                         Text(sizeText)
                     }
@@ -186,10 +213,13 @@ struct DriveAlbumDetailView: View {
                     .foregroundStyle(.tertiary)
             }
 
-            if !album.items.isEmpty {
+            if !visibleItems.isEmpty {
                 HStack(spacing: 12) {
                     Button {
-                        let tracks = album.toTracks { driveService.offlineRelativePath(forFileID: $0) }
+                        let tracks = album.toTracks(
+                            excludingDriveFileIDs: library.deletedDriveFileIDs,
+                            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
+                        )
                         player.playAll(tracks, shuffled: false)
                     } label: {
                         Label("Play", systemImage: "play.fill")
@@ -202,7 +232,10 @@ struct DriveAlbumDetailView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        let tracks = album.toTracks { driveService.offlineRelativePath(forFileID: $0) }
+                        let tracks = album.toTracks(
+                            excludingDriveFileIDs: library.deletedDriveFileIDs,
+                            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
+                        )
                         player.playAll(tracks, shuffled: true)
                     } label: {
                         Label("Shuffle", systemImage: "shuffle")
@@ -246,64 +279,37 @@ struct DriveAlbumDetailView: View {
             } label: {
                 HStack(spacing: 12) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color(red: 0.16, green: 0.52, blue: 0.96), Color(red: 0.12, green: 0.74, blue: 0.70)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 48, height: 48)
-
                         if isCurrent && player.isLoading {
                             ProgressView()
-                                .tint(.white)
+                                .controlSize(.small)
+                                .tint(Color.accentColor)
                         } else if isCurrent {
                             Image(systemName: player.isPlaying ? "waveform" : "pause.fill")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(Color.accentColor)
                                 .contentTransition(.symbolEffect(.replace))
                         } else {
-                            Image(systemName: "music.note")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(.white)
+                            TrackSourceIndicatorView(
+                                source: .googleDrive,
+                                isOfflineDownloaded: isOffline,
+                                isCached: isCached
+                            )
                         }
                     }
+                    .frame(width: 24, height: 24)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.displayTitle)
-                            .font(.body.weight(isCurrent ? .semibold : .medium))
-                            .foregroundStyle(isCurrent ? Color.accentColor : .primary)
-                            .lineLimit(1)
+                    Text(item.displayTitle)
+                        .font(.body.weight(isCurrent ? .semibold : .regular))
+                        .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                        .lineLimit(1)
 
-                        HStack(spacing: 6) {
-                            if let ext = item.inferredExtension?.uppercased() {
-                                Text(ext)
-                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color(.tertiarySystemFill), in: Capsule())
-                            }
-                            if let sizeText = item.formattedSize {
-                                Text(sizeText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if isOffline {
-                                Label("Offline", systemImage: "arrow.down.circle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.green)
-                            } else if isCached {
-                                Label("Cached", systemImage: "bolt.circle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.blue)
-                            }
-                        }
+                    Spacer(minLength: 8)
+
+                    if let sizeText = item.formattedSize {
+                        Text(sizeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-
-                    Spacer(minLength: 4)
                 }
                 .contentShape(Rectangle())
             }
@@ -313,32 +319,44 @@ struct DriveAlbumDetailView: View {
                 ProgressView(value: progress)
                     .progressViewStyle(.circular)
                     .frame(width: 24, height: 24)
-            } else if isOffline {
-                Button {
-                    driveService.removeOfflineCopy(fileId: item.id)
-                } label: {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                        .font(.title3)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Remove offline download")
             } else {
-                Button {
-                    Task { await downloadOffline(item, albumName: album.name) }
+                Menu {
+                    if isOffline {
+                        Button {
+                            driveService.removeOfflineCopy(fileId: item.id)
+                        } label: {
+                            Label("Remove Offline Copy", systemImage: "icloud.and.arrow.down")
+                        }
+                    } else {
+                        Button {
+                            Task { await downloadOffline(item, albumName: album.name) }
+                        } label: {
+                            Label("Download for Offline", systemImage: "arrow.down.circle")
+                        }
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        moveDriveItemToDeleted(item, in: album)
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
                 } label: {
-                    Image(systemName: "arrow.down.circle")
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .font(.title3)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Download for offline playback")
+                .accessibilityLabel("Track Options for \(item.displayTitle)")
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .padding(.horizontal, 10)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(isCurrent ? Color.accentColor.opacity(0.09) : Color.clear)
         )
         .contextMenu {
@@ -349,10 +367,10 @@ struct DriveAlbumDetailView: View {
             }
 
             if isOffline {
-                Button(role: .destructive) {
+                Button {
                     driveService.removeOfflineCopy(fileId: item.id)
                 } label: {
-                    Label("Remove Offline Copy", systemImage: "trash")
+                    Label("Remove Offline Copy", systemImage: "icloud.and.arrow.down")
                 }
             } else {
                 Button {
@@ -361,16 +379,37 @@ struct DriveAlbumDetailView: View {
                     Label("Download for Offline", systemImage: "arrow.down.circle")
                 }
             }
+
+            Button(role: .destructive) {
+                moveDriveItemToDeleted(item, in: album)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
         }
     }
 
     private func playDriveItem(_ item: DriveItem, in album: DriveAlbum) {
-        let tracks = album.toTracks { driveService.offlineRelativePath(forFileID: $0) }
+        let tracks = album.toTracks(
+            excludingDriveFileIDs: library.deletedDriveFileIDs,
+            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
+        )
         let target = item.toTrack(
             albumName: album.name,
             offlineRelativePath: driveService.offlineRelativePath(forFileID: item.id)
         )
         player.play(track: target, in: tracks)
+    }
+
+    private func moveDriveItemToDeleted(_ item: DriveItem, in album: DriveAlbum) {
+        let track = item.toTrack(
+            albumName: album.name,
+            offlineRelativePath: driveService.offlineRelativePath(forFileID: item.id),
+            dateAdded: item.modifiedTime ?? album.dateAdded
+        )
+        withAnimation(.snappy) {
+            library.moveToDeleted(track, driveItem: item, sourceDriveAlbumID: album.id)
+        }
+        player.removeTrackFromQueue(id: track.id)
     }
 
     private func downloadOffline(_ item: DriveItem, albumName: String) async {

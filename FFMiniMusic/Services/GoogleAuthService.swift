@@ -7,8 +7,10 @@ import UIKit
 @MainActor
 @Observable
 final class GoogleAuthService {
-    static let driveReadOnlyScope = "https://www.googleapis.com/auth/drive.readonly"
-    static let requiredDriveScopes = [driveReadOnlyScope]
+    /// Google Drive's recommended minimal non-restricted scope: grants access only to files
+    /// explicitly selected by the user in Google Picker or created by FFMini Music.
+    static let driveFileScope = "https://www.googleapis.com/auth/drive.file"
+    static let requiredDriveScopes = [driveFileScope]
 
     private(set) var isSignedIn = false
     private(set) var hasDriveScope = false
@@ -95,16 +97,19 @@ final class GoogleAuthService {
         }
     }
 
-    func requestDriveScopeIfNeeded() async {
-        guard !isBusy else { return }
+    @discardableResult
+    func requestDriveScopeIfNeeded() async -> Bool {
+        guard !isBusy else { return hasDriveScope }
         guard isConfigured else {
             errorMessage = "Google OAuth Client ID or URL scheme is not configured properly."
-            return
+            return false
         }
-        guard !hasDriveScope else { return }
+        if hasDriveScope {
+            return true
+        }
         guard let presentingVC = Self.topViewController() else {
             errorMessage = "Unable to find an active window to present Google Sign-In."
-            return
+            return false
         }
 
         ensureSDKConfiguration()
@@ -130,11 +135,13 @@ final class GoogleAuthService {
                 )
             }
             applySignedInUser(result.user)
+            return hasDriveScope
         } catch let error as NSError {
             if error.code == GIDSignInError.canceled.rawValue {
-                return
+                return false
             }
             errorMessage = error.localizedDescription
+            return false
         }
     }
 

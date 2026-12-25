@@ -184,62 +184,37 @@ struct DriveFolderView: View {
             } label: {
                 HStack(spacing: 12) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [.blue, .teal],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 48, height: 48)
-
                         if isCurrent && player.isLoading {
                             ProgressView()
-                                .tint(.white)
+                                .controlSize(.small)
+                                .tint(Color.accentColor)
                         } else if isCurrent {
                             Image(systemName: player.isPlaying ? "waveform" : "pause.fill")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(Color.accentColor)
                                 .contentTransition(.symbolEffect(.replace))
                         } else {
-                            Image(systemName: "music.note")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(.white)
+                            TrackSourceIndicatorView(
+                                source: .googleDrive,
+                                isOfflineDownloaded: isOffline,
+                                isCached: isCached
+                            )
                         }
                     }
+                    .frame(width: 24, height: 24)
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.displayTitle)
-                            .font(.body.weight(isCurrent ? .semibold : .regular))
-                            .foregroundStyle(isCurrent ? Color.accentColor : .primary)
-                            .lineLimit(1)
+                    Text(item.displayTitle)
+                        .font(.body.weight(isCurrent ? .semibold : .regular))
+                        .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                        .lineLimit(1)
 
-                        HStack(spacing: 6) {
-                            if let ext = item.inferredExtension?.uppercased() {
-                                Text(ext)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color(.tertiarySystemFill), in: Capsule())
-                            }
-                            if let sizeText = item.formattedSize {
-                                Text(sizeText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if isOffline {
-                                Label("Offline", systemImage: "arrow.down.circle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.green)
-                            } else if isCached {
-                                Label("Cached", systemImage: "bolt.circle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.blue)
-                            }
-                        }
+                    Spacer(minLength: 8)
+
+                    if let sizeText = item.formattedSize {
+                        Text(sizeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Spacer(minLength: 4)
                 }
                 .contentShape(Rectangle())
             }

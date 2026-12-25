@@ -98,6 +98,34 @@ struct PlaybackQueue: Sendable {
         }
     }
 
+    mutating func removeTracks(ids: Set<String>) -> (wasCurrentRemoved: Bool, nextTrack: Track?) {
+        guard !ids.isEmpty else { return (false, currentTrack) }
+        originalTracks.removeAll { ids.contains($0.id) }
+
+        guard let oldIndex = currentIndex, activeTracks.indices.contains(oldIndex) else {
+            activeTracks.removeAll { ids.contains($0.id) }
+            currentIndex = nil
+            return (false, nil)
+        }
+
+        let currentID = activeTracks[oldIndex].id
+        let wasCurrentRemoved = ids.contains(currentID)
+        let removedBeforeCurrent = activeTracks.prefix(oldIndex).reduce(0) { count, track in
+            count + (ids.contains(track.id) ? 1 : 0)
+        }
+
+        activeTracks.removeAll { ids.contains($0.id) }
+
+        if activeTracks.isEmpty {
+            currentIndex = nil
+            return (wasCurrentRemoved, nil)
+        }
+
+        let adjustedIndex = max(0, min(oldIndex - removedBeforeCurrent, activeTracks.count - 1))
+        currentIndex = adjustedIndex
+        return (wasCurrentRemoved, activeTracks[adjustedIndex])
+    }
+
     mutating func selectTrack(at index: Int) -> Track? {
         guard activeTracks.indices.contains(index) else { return nil }
         currentIndex = index

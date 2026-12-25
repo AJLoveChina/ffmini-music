@@ -62,7 +62,7 @@ struct DriveItem: Identifiable, Codable, Hashable, Sendable {
         Track(
             id: "gdrive-\(id)",
             title: displayTitle,
-            artist: "Google Drive",
+            artist: "",
             album: albumName,
             duration: 0,
             source: .googleDrive,

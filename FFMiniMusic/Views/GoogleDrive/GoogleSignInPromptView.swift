@@ -28,7 +28,7 @@ struct GoogleSignInPromptView: View {
                     Text("Connect Google Drive")
                         .font(.title2.bold())
 
-                    Text("Pick specific folders from Google Drive as music albums, play with automatic caching, and save tracks offline.")
+                    Text("Pick specific audio files from Google Drive using Google Picker, play with automatic caching, and save tracks offline.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -41,13 +41,13 @@ struct GoogleSignInPromptView: View {
                     configurationWarningCard
                 } else if googleAuth.isSignedIn && !googleAuth.hasDriveScope {
                     VStack(spacing: 12) {
-                        Text("Signed in as \(googleAuth.userEmail ?? "Google User"), but Google Drive read permission has not been granted yet.")
+                        Text("Signed in as \(googleAuth.userEmail ?? "Google User"), but per-file Google Drive access has not been granted yet.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
 
                         Button {
-                            Task { await googleAuth.requestDriveScopeIfNeeded() }
+                            Task { _ = await googleAuth.requestDriveScopeIfNeeded() }
                         } label: {
                             HStack(spacing: 10) {
                                 if googleAuth.isBusy {
@@ -130,7 +130,7 @@ struct GoogleSignInPromptView: View {
                 )
                 privacyRow(
                     icon: "music.note",
-                    text: "Read-only access: FFMini Music only queries folder names when you pick an album and audio files inside folders you select. Documents, photos, and other files are never read."
+                    text: "Minimal per-file access (drive.file): FFMini Music can only access audio files you explicitly select in Google Picker — it never asks for access to all of your Drive files."
                 )
                 privacyRow(
                     icon: "hand.raised.fill",
@@ -168,8 +168,8 @@ struct GoogleSignInPromptView: View {
                 .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("1. Create an iOS OAuth Client ID in Google Cloud Console and enable the Google Drive API.")
-                Text("2. Paste GOOGLE_CLIENT_ID and GOOGLE_REVERSED_CLIENT_ID into FFMiniMusic/Config/Secrets.xcconfig.")
+                Text("1. Create an iOS OAuth Client ID and API Key in Google Cloud Console, and enable Google Drive API + Google Picker API.")
+                Text("2. Paste GOOGLE_CLIENT_ID, GOOGLE_REVERSED_CLIENT_ID, and GOOGLE_PICKER_API_KEY into FFMiniMusic/Config/Secrets.xcconfig.")
                 Text("3. Rebuild and run the app.")
             }
             .font(.caption)

@@ -32,6 +32,9 @@ struct ImportSummary: Sendable {
 @Observable
 final class LocalMusicLibraryService {
     private(set) var tracks: [Track] = []
+    private(set) var deletedTracks: [DeletedTrack] = []
+    private(set) var deletedTrackIDs: Set<String> = []
+    private(set) var deletedDriveFileIDs: Set<String> = []
     private(set) var isImporting = false
     var lastImportMessage: String?
 
@@ -52,10 +55,15 @@ final class LocalMusicLibraryService {
         self.baseDirectory = baseDirectory
         ensureDirectoriesExist()
         loadTracks()
+        loadDeletedTracks()
     }
 
     private var libraryIndexURL: URL {
         baseDirectory.appendingPathComponent("library.json")
+    }
+
+    private var deletedTracksIndexURL: URL {
+        baseDirectory.appendingPathComponent("deleted_tracks.json")
     }
 
     private var localMusicDirectory: URL {
@@ -119,6 +127,50 @@ final class LocalMusicLibraryService {
         } catch {
             // Keep in-memory state consistent even if disk write fails.
         }
+    }
+
+    func loadDeletedTracks() {
+        guard fileManager.fileExists(atPath: deletedTracksIndexURL.path) else {
+            deletedTracks = []
+            rebuildDeletedIndexes()
+            return
+        }
+        do {
+            let data = try Data(contentsOf: deletedTracksIndexURL)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let decoded = try decoder.decode([DeletedTrack].self, from: data)
+            deletedTracks = decoded.sorted { $0.deletedAt > $1.deletedAt }
+            rebuildDeletedIndexes()
+        } catch {
+            deletedTracks = []
+            rebuildDeletedIndexes()
+        }
+    }
+
+    private func saveDeletedTracks() {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(deletedTracks)
+            try data.write(to: deletedTracksIndexURL, options: .atomic)
+        } catch {
+            // Keep in-memory state consistent even if disk write fails.
+        }
+    }
+
+    private func rebuildDeletedIndexes() {
+        deletedTrackIDs = Set(deletedTracks.map(\.id))
+        deletedDriveFileIDs = Set(deletedTracks.compactMap(\.driveFileId))
+    }
+
+    func isTrackDeleted(id: String) -> Bool {
+        deletedTrackIDs.contains(id)
+    }
+
+    func isDriveFileDeleted(_ fileId: String) -> Bool {
+        deletedDriveFileIDs.contains(fileId)
     }
 
     // MARK: - Files App Import
@@ -213,7 +265,7 @@ final class LocalMusicLibraryService {
         defer { isImporting = false }
 
         var summary = ImportSummary()
-        let existingIDs = Set(tracks.map(\.id))
+        let existingIDs = Set(tracks.map(\.id)).union(deletedTrackIDs)
 
         for item in items {
             let trackID = "apple-music-\(item.persistentID)"
@@ -260,6 +312,11 @@ final class LocalMusicLibraryService {
     // MARK: - Offline Google Drive & Updates
 
     func registerOfflineDriveTrack(_ track: Track) {
+        if deletedTrackIDs.contains(track.id) {
+            deletedTracks.removeAll { $0.id == track.id }
+            rebuildDeletedIndexes()
+            saveDeletedTracks()
+        }
         if let index = tracks.firstIndex(where: { $0.id == track.id }) {
             tracks[index] = track
         } else {
@@ -269,14 +326,118 @@ final class LocalMusicLibraryService {
     }
 
     func updateTrackMetadata(_ updated: Track) {
-        guard let index = tracks.firstIndex(where: { $0.id == updated.id }) else { return }
-        tracks[index] = updated
-        saveTracks()
+        if let index = tracks.firstIndex(where: { $0.id == updated.id }) {
+            tracks[index] = updated
+            saveTracks()
+        }
+        if let deletedIndex = deletedTracks.firstIndex(where: { $0.id == updated.id }) {
+            deletedTracks[deletedIndex].track = updated
+            saveDeletedTracks()
+        }
+    }
+
+    // MARK: - Soft Delete (Deleted Album) & Permanent Deletion
+
+    /// Moves a track into the Deleted album without deleting its underlying file from disk or Google Drive.
+    func moveToDeleted(
+        _ track: Track,
+        driveItem: DriveItem? = nil,
+        sourceDriveAlbumID: String? = nil
+    ) {
+        guard !deletedTrackIDs.contains(track.id) else { return }
+
+        let existingLocalIndex = tracks.firstIndex(where: { $0.id == track.id })
+        let storedTrack = existingLocalIndex.map { tracks[$0] } ?? track
+        let wasInLocalLibrary = existingLocalIndex != nil
+
+        if let idx = existingLocalIndex {
+            tracks.remove(at: idx)
+            saveTracks()
+        }
+
+        let entry = DeletedTrack(
+            track: storedTrack,
+            deletedAt: Date(),
+            driveItem: driveItem,
+            sourceDriveAlbumID: sourceDriveAlbumID,
+            wasInLocalLibrary: wasInLocalLibrary
+        )
+        deletedTracks.insert(entry, at: 0)
+        rebuildDeletedIndexes()
+        saveDeletedTracks()
+    }
+
+    /// Restores a single track from the Deleted album back to the active Library / Drive album.
+    func restoreDeletedTrack(id: String) {
+        guard let index = deletedTracks.firstIndex(where: { $0.id == id }) else { return }
+        let entry = deletedTracks.remove(at: index)
+        rebuildDeletedIndexes()
+        saveDeletedTracks()
+
+        if entry.wasInLocalLibrary || entry.track.source != .googleDrive {
+            if !tracks.contains(where: { $0.id == entry.track.id }) {
+                tracks.insert(entry.track, at: 0)
+                tracks.sort { $0.dateAdded > $1.dateAdded }
+                saveTracks()
+            }
+        }
+    }
+
+    /// Restores all tracks from the Deleted album back to the active Library / Drive albums.
+    func restoreAllDeletedTracks() {
+        guard !deletedTracks.isEmpty else { return }
+        let entries = deletedTracks
+        deletedTracks = []
+        rebuildDeletedIndexes()
+        saveDeletedTracks()
+
+        var didRestoreLocal = false
+        for entry in entries {
+            if (entry.wasInLocalLibrary || entry.track.source != .googleDrive),
+               !tracks.contains(where: { $0.id == entry.track.id }) {
+                tracks.insert(entry.track, at: 0)
+                didRestoreLocal = true
+            }
+        }
+        if didRestoreLocal {
+            tracks.sort { $0.dateAdded > $1.dateAdded }
+            saveTracks()
+        }
+    }
+
+    /// Permanently removes a deleted track record and cleans up any local audio or artwork files on disk.
+    /// For Google Drive tracks, call this only after deleting from Google Drive succeeds.
+    func permanentlyRemoveDeletedTrack(id: String) {
+        guard let index = deletedTracks.firstIndex(where: { $0.id == id }) else { return }
+        let entry = deletedTracks.remove(at: index)
+        rebuildDeletedIndexes()
+        saveDeletedTracks()
+
+        removeLocalFilesOnDisk(for: entry.track)
+    }
+
+    /// Permanently removes multiple deleted track records and cleans up any local files on disk.
+    func permanentlyRemoveDeletedTracks(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let toRemove = deletedTracks.filter { ids.contains($0.id) }
+        guard !toRemove.isEmpty else { return }
+
+        deletedTracks.removeAll { ids.contains($0.id) }
+        rebuildDeletedIndexes()
+        saveDeletedTracks()
+
+        for entry in toRemove {
+            removeLocalFilesOnDisk(for: entry.track)
+        }
     }
 
     func removeTrack(_ track: Track) {
         tracks.removeAll { $0.id == track.id }
+        removeLocalFilesOnDisk(for: track)
+        saveTracks()
+    }
 
+    private func removeLocalFilesOnDisk(for track: Track) {
         if let relPath = track.localRelativePath {
             let url = baseDirectory.appendingPathComponent(relPath)
             try? fileManager.removeItem(at: url)
@@ -285,8 +446,6 @@ final class LocalMusicLibraryService {
             let url = baseDirectory.appendingPathComponent(artworkPath)
             try? fileManager.removeItem(at: url)
         }
-
-        saveTracks()
     }
 
     func removeOfflineDriveTrack(driveFileId: String) {

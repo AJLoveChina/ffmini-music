@@ -27,6 +27,7 @@ struct LibraryView: View {
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(AudioPlayerService.self) private var player
 
+    @State private var navigationPath = NavigationPath()
     @State private var selectedFilter: LibraryFilter = .all
     @State private var searchText = ""
     @State private var isShowingFileImporter = false
@@ -39,6 +40,7 @@ struct LibraryView: View {
         LibraryTrackCatalog.combinedTracks(
             localTracks: library.tracks,
             driveAlbums: driveService.driveAlbums,
+            deletedTrackIDs: library.deletedTrackIDs,
             offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
         )
     }
@@ -73,7 +75,7 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             Group {
                 if allTracks.isEmpty {
                     emptyStateView
@@ -82,6 +84,14 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("Library")
+            .navigationDestination(for: LibraryAlbumDestination.self) { destination in
+                switch destination {
+                case .localAlbum(let albumID):
+                    LocalAlbumDetailView(albumID: albumID)
+                case .driveAlbum(let albumID):
+                    DriveAlbumDetailView(albumID: albumID)
+                }
+            }
             .searchable(text: $searchText, prompt: "Search songs, artists, albums")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -203,7 +213,7 @@ struct LibraryView: View {
         ContentUnavailableView {
             Label("No Music Yet", systemImage: "music.note")
         } description: {
-            Text("Import audio files (MP3, M4A, FLAC, WAV) from the Files app, add songs from your Apple Music library, or add a folder from Google Drive.")
+            Text("Import audio files (MP3, M4A, FLAC, WAV) from the Files app, add songs from your Apple Music library, or pick music files from Google Drive.")
         } actions: {
             VStack(spacing: 12) {
                 Button {
@@ -317,6 +327,7 @@ struct LibraryView: View {
         let isCloudOnlyDrive = track.source == .googleDrive && !track.hasLocalFileOnDisk
         let isCached = driveFileId.map { driveService.isCached(fileId: $0) } ?? false
         let downloadProgress = driveFileId.flatMap { driveService.activeDownloads[$0] }
+        let albumDestination = LibraryAlbumDestination.resolve(for: track, driveAlbums: driveService.driveAlbums)
 
         Button {
             player.play(track: track, in: filteredTracks)
@@ -328,21 +339,35 @@ struct LibraryView: View {
                 isLoading: player.isLoading && player.currentTrack?.id == track.id,
                 isCached: isCached,
                 downloadProgress: downloadProgress,
+                onGoToAlbum: albumDestination.map { destination in
+                    { navigationPath.append(destination) }
+                },
                 onDownloadOffline: isCloudOnlyDrive ? {
                     Task { await downloadOffline(track) }
                 } : nil,
-                deleteLabel: isOfflineDrive ? "Remove Offline Copy" : "Remove from Library",
-                onDelete: isCloudOnlyDrive ? nil : {
-                    removeTrackOrOfflineCopy(track)
+                onRemoveOffline: (isOfflineDrive && driveFileId != nil) ? {
+                    if let fileId = driveFileId {
+                        driveService.removeOfflineCopy(fileId: fileId)
+                    }
+                } : nil,
+                deleteLabel: "Delete",
+                onDelete: {
+                    moveTrackToDeleted(track)
                 }
             )
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
+        .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
         .listRowSeparatorTint(Color.primary.opacity(0.08))
-        .alignmentGuide(.listRowSeparatorLeading) { _ in 76 }
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 44 }
         .listRowBackground(Color.clear)
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button(role: .destructive) {
+                moveTrackToDeleted(track)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+
             if isCloudOnlyDrive {
                 Button {
                     Task { await downloadOffline(track) }
@@ -350,12 +375,6 @@ struct LibraryView: View {
                     Label("Download", systemImage: "arrow.down.circle")
                 }
                 .tint(.blue)
-            } else {
-                Button(role: .destructive) {
-                    removeTrackOrOfflineCopy(track)
-                } label: {
-                    Label(isOfflineDrive ? "Remove Offline" : "Delete", systemImage: "trash")
-                }
             }
         }
     }
@@ -473,12 +492,16 @@ struct LibraryView: View {
         }
     }
 
-    private func removeTrackOrOfflineCopy(_ track: Track) {
-        if track.source == .googleDrive, let fileId = track.driveFileId {
-            driveService.removeOfflineCopy(fileId: fileId)
-        } else {
-            library.removeTrack(track)
+    private func moveTrackToDeleted(_ track: Track) {
+        let driveDetails = track.driveFileId.flatMap { driveService.driveItemDetails(forFileID: $0) }
+        withAnimation(.snappy) {
+            library.moveToDeleted(
+                track,
+                driveItem: driveDetails?.item,
+                sourceDriveAlbumID: driveDetails?.albumID
+            )
         }
+        player.removeTrackFromQueue(id: track.id)
     }
 
     private func downloadOffline(_ track: Track) async {

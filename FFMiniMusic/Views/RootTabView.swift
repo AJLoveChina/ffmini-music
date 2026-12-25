@@ -29,21 +29,24 @@ struct RootTabView: View {
             LibraryView()
                 .environment(\.isMiniPlayerHostActive, selectedTab == .library)
                 .tabItem {
-                    Label("Library", systemImage: "music.note.list")
+                    Image(systemName: "music.note.list")
+                        .accessibilityLabel("Library")
                 }
                 .tag(AppTab.library)
 
             AlbumsTabView()
                 .environment(\.isMiniPlayerHostActive, selectedTab == .albums)
                 .tabItem {
-                    Label("Albums", systemImage: "square.stack.fill")
+                    Image(systemName: "square.stack")
+                        .accessibilityLabel("Albums")
                 }
                 .tag(AppTab.albums)
 
             SettingsView()
                 .environment(\.isMiniPlayerHostActive, selectedTab == .settings)
                 .tabItem {
-                    Label("Settings", systemImage: "gearshape")
+                    Image(systemName: "gearshape")
+                        .accessibilityLabel("Settings")
                 }
                 .tag(AppTab.settings)
         }

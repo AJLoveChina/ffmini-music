@@ -20,6 +20,7 @@ struct SettingsView: View {
         LibraryTrackCatalog.combinedTracks(
             localTracks: library.tracks,
             driveAlbums: driveService.driveAlbums,
+            deletedTrackIDs: library.deletedTrackIDs,
             offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
         ).count
     }
@@ -51,14 +52,14 @@ struct SettingsView: View {
                             }
                         }
 
-                        LabeledContent("Drive Read Access") {
-                            Text(googleAuth.hasDriveScope ? "Granted" : "Missing")
+                        LabeledContent("Drive Access") {
+                            Text(googleAuth.hasDriveScope ? "Per-file (drive.file)" : "Missing")
                                 .foregroundStyle(googleAuth.hasDriveScope ? .green : .orange)
                         }
 
                         if !googleAuth.hasDriveScope {
                             Button {
-                                Task { await googleAuth.requestDriveScopeIfNeeded() }
+                                Task { _ = await googleAuth.requestDriveScopeIfNeeded() }
                             } label: {
                                 Label("Grant Google Drive Access", systemImage: "lock.open.fill")
                             }
@@ -99,6 +100,7 @@ struct SettingsView: View {
                 Section("Storage & Offline Cache") {
                     LabeledContent("Library Tracks", value: "\(totalLibraryTrackCount)")
                     LabeledContent("Google Drive Albums", value: "\(driveService.driveAlbums.count)")
+                    LabeledContent("Deleted Album Tracks", value: "\(library.deletedTracks.count)")
                     LabeledContent("Offline Drive Downloads", value: formatBytes(offlineSize))
                     LabeledContent("Drive Playback Cache", value: formatBytes(cacheSize))
 
@@ -112,10 +114,14 @@ struct SettingsView: View {
 
                 Section("OAuth & Privacy") {
                     LabeledContent("Auth Mode", value: "Client-side PKCE (No backend)")
-                    LabeledContent("Drive Access", value: "Read-only (Folders & Audio)")
+                    LabeledContent("Drive Scope", value: "Per-file only (drive.file)")
                     LabeledContent("Google Client ID") {
                         Text(googleAuth.isConfigured ? "Configured" : "Placeholder")
                             .foregroundStyle(googleAuth.isConfigured ? .green : .orange)
+                    }
+                    LabeledContent("Google Picker API Key") {
+                        Text(googleAuth.config.isGooglePickerConfigured ? "Configured" : "Placeholder")
+                            .foregroundStyle(googleAuth.config.isGooglePickerConfigured ? .green : .orange)
                     }
                 }
 

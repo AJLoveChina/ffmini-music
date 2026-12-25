@@ -104,12 +104,41 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
         return FileManager.default.fileExists(atPath: url.path)
     }
 
+    /// Artist trimmed of whitespace and legacy placeholder source names (such as "Google Drive").
+    var cleanedArtist: String {
+        let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if source == .googleDrive && trimmed.caseInsensitiveCompare("Google Drive") == .orderedSame {
+            return ""
+        }
+        return trimmed
+    }
+
+    var cleanedAlbum: String {
+        album.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Clean subtitle for music list rows. Returns `nil` instead of source labels like "Google Drive" or "Local".
+    func listSubtitle(includeAlbum: Bool = true) -> String? {
+        let artistText = cleanedArtist
+        let albumText = includeAlbum ? cleanedAlbum : ""
+        if !artistText.isEmpty && !albumText.isEmpty {
+            return "\(artistText) · \(albumText)"
+        }
+        if !artistText.isEmpty {
+            return artistText
+        }
+        if !albumText.isEmpty {
+            return albumText
+        }
+        return nil
+    }
+
     var displayArtist: String {
-        artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Unknown Artist" : artist
+        cleanedArtist.isEmpty ? "Unknown Artist" : cleanedArtist
     }
 
     var displayAlbum: String {
-        album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Unknown Album" : album
+        cleanedAlbum.isEmpty ? "Unknown Album" : cleanedAlbum
     }
 
     var formattedDuration: String {

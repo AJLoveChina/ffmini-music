@@ -29,6 +29,7 @@ struct MiniPlayerBar: View {
     @State private var scrubTime: TimeInterval = 0
     @State private var scrubDuration: TimeInterval = 0
     @State private var cardDragStartTime: TimeInterval?
+    @State private var cardDragStartTranslationX: CGFloat = 0
 
     var body: some View {
         if let track = player.currentTrack {
@@ -110,21 +111,27 @@ struct MiniPlayerBar: View {
                             // Read timeline lazily inside gesture callbacks so MiniPlayerBar.body
                             // never subscribes to periodic currentTime updates.
                             let duration = player.timeline.duration
-                            guard !player.isLoading, duration > 0,
-                                  abs(value.translation.width) > abs(value.translation.height) else {
-                                return
-                            }
+                            guard !player.isLoading, duration > 0 else { return }
+
                             if cardDragStartTime == nil {
-                                cardDragStartTime = player.timeline.currentTime
+                                guard abs(value.translation.width) > abs(value.translation.height) else {
+                                    return
+                                }
+                                let startTime = player.timeline.currentTime
+                                cardDragStartTime = startTime
+                                cardDragStartTranslationX = value.translation.width
                                 scrubDuration = duration
+                                scrubTime = startTime
                                 isScrubbing = true
                                 triggerLightHaptic()
                             }
+
                             let start = cardDragStartTime ?? player.timeline.currentTime
                             let effectiveWidth = max(UIScreen.main.bounds.width - 48, 1)
+                            let deltaX = value.translation.width - cardDragStartTranslationX
                             scrubTime = MiniPlayerScrubMath.relativeSeekTime(
                                 startTime: start,
-                                translationX: value.translation.width,
+                                translationX: deltaX,
                                 width: effectiveWidth,
                                 duration: duration
                             )
@@ -133,8 +140,11 @@ struct MiniPlayerBar: View {
                             guard cardDragStartTime != nil else { return }
                             let target = scrubTime
                             cardDragStartTime = nil
-                            isScrubbing = false
+                            cardDragStartTranslationX = 0
+                            // Commit seek BEFORE clearing isScrubbing so timeline.currentTime already
+                            // matches target on the very first non-scrubbing frame (no flash).
                             player.seek(to: target)
+                            isScrubbing = false
                         }
                 )
 
@@ -158,6 +168,11 @@ struct MiniPlayerBar: View {
                     .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
             )
             .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+            .onChange(of: track.id) { _, _ in
+                cardDragStartTime = nil
+                cardDragStartTranslationX = 0
+                isScrubbing = false
+            }
         }
     }
 
@@ -171,8 +186,8 @@ struct MiniPlayerBar: View {
             }
             return "Loading audio…"
         }
-        if !track.album.isEmpty {
-            return "\(track.displayArtist) · \(track.album)"
+        if let subtitle = track.listSubtitle(includeAlbum: true) {
+            return subtitle
         }
         return track.displayArtist
     }
@@ -214,42 +229,51 @@ private struct MiniPlayerProgressScrubber: View {
         GeometryReader { proxy in
             let width = max(proxy.size.width, 1)
             let fraction = progressFraction
-            let barHeight: CGFloat = isScrubbing ? 6 : 3.5
-            let knobSize: CGFloat = isScrubbing ? 12 : 7
+            let maxBarHeight: CGFloat = 6
+            let barScaleY: CGFloat = isScrubbing ? 1.0 : (3.5 / maxBarHeight)
+            let knobContainerSize: CGFloat = 12
+            let knobScale: CGFloat = isScrubbing ? 1.0 : (7.0 / knobContainerSize)
 
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.primary.opacity(0.12))
-                    .frame(height: barHeight)
+                    .frame(height: maxBarHeight)
+                    .scaleEffect(y: barScaleY, anchor: .center)
+                    .animation(.easeOut(duration: 0.14), value: isScrubbing)
 
                 Capsule()
                     .fill(Color.accentColor)
-                    .frame(width: max(0, width * fraction), height: barHeight)
+                    .frame(height: maxBarHeight)
+                    .scaleEffect(y: barScaleY, anchor: .center)
+                    .animation(.easeOut(duration: 0.14), value: isScrubbing)
+                    .frame(width: max(0, width * fraction), alignment: .leading)
 
                 if canScrub {
                     Circle()
                         .fill(Color.accentColor)
-                        .frame(width: knobSize, height: knobSize)
-                        .offset(x: max(0, min(width - knobSize, width * fraction - knobSize / 2)))
+                        .frame(width: knobContainerSize, height: knobContainerSize)
+                        .scaleEffect(knobScale)
+                        .animation(.easeOut(duration: 0.14), value: isScrubbing)
+                        .offset(x: max(0, min(width - knobContainerSize, width * fraction - knobContainerSize / 2)))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             .contentShape(Rectangle())
-            .animation(.easeOut(duration: 0.14), value: isScrubbing)
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         guard canScrub else { return }
+                        let target = MiniPlayerScrubMath.directSeekTime(
+                            locationX: value.location.x,
+                            width: width,
+                            duration: timeline.duration
+                        )
+                        scrubTime = target
                         if !isScrubbing {
                             scrubDuration = timeline.duration
                             isScrubbing = true
                             onScrubStart()
                         }
-                        scrubTime = MiniPlayerScrubMath.directSeekTime(
-                            locationX: value.location.x,
-                            width: width,
-                            duration: timeline.duration
-                        )
                     }
                     .onEnded { value in
                         guard canScrub else { return }
@@ -259,8 +283,9 @@ private struct MiniPlayerProgressScrubber: View {
                             duration: timeline.duration
                         )
                         scrubTime = target
-                        isScrubbing = false
+                        // Commit seek BEFORE clearing isScrubbing so timeline.currentTime matches target immediately.
                         onSeek(target)
+                        isScrubbing = false
                     }
             )
             .accessibilityElement(children: .ignore)
