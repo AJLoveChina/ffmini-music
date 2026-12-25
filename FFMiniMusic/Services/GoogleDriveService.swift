@@ -508,12 +508,23 @@ final class GoogleDriveService: DriveAudioResolving {
         return try JSONDecoder().decode(DriveFileListResponse.RawFile.self, from: data)
     }
 
-    // MARK: - Google Picker Payload & HTML Helpers
+    // MARK: - Hosted Google Picker URL & Callback Helpers
 
-    struct PickedDocumentsResult: Sendable {
+    static let hostedPickerBaseURL = URL(string: "https://music.ffmini.com/picker/")!
+
+    private static let rfc3986Unreserved = CharacterSet.alphanumerics
+        .union(CharacterSet(charactersIn: "-._~"))
+
+    struct PickedDocumentsResult: Equatable, Sendable {
         let audioItems: [DriveItem]
         let skippedNonAudioCount: Int
         let firstParentID: String?
+    }
+
+    enum HostedPickerCallbackResult: Equatable, Sendable {
+        case picked(PickedDocumentsResult)
+        case cancelled
+        case error(String)
     }
 
     static func parsePickedDocuments(_ rawDocuments: [[String: Any]]) -> PickedDocumentsResult {
@@ -579,159 +590,97 @@ final class GoogleDriveService: DriveAudioResolving {
         )
     }
 
-    static func buildPickerHTML(
+    /// Builds the `https://music.ffmini.com/picker/#...` URL launched inside `ASWebAuthenticationSession`.
+    /// All sensitive parameters (OAuth token, API key) are placed strictly in the URL fragment (`#`)
+    /// so they are never sent over HTTP to any server.
+    static func buildHostedPickerURL(
         apiKey: String,
         appId: String,
         oauthToken: String,
-        origin: String = "https://localhost"
-    ) -> String {
-        let configDict: [String: String] = [
-            "apiKey": apiKey,
-            "appId": appId,
-            "oauthToken": oauthToken,
-            "origin": origin
-        ]
-        let configJSON: String
-        if let data = try? JSONSerialization.data(withJSONObject: configDict, options: [.sortedKeys]),
-           let json = String(data: data, encoding: .utf8) {
-            configJSON = json
-        } else {
-            configJSON = "{}"
+        callbackScheme: String,
+        state: String,
+        baseURL: URL = hostedPickerBaseURL
+    ) -> URL? {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = oauthToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedScheme = callbackScheme.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedState = state.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty, !trimmedToken.isEmpty, !trimmedScheme.isEmpty, !trimmedState.isEmpty,
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
         }
 
-        return """
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-          <style>
-            html, body {
-              margin: 0;
-              padding: 0;
-              width: 100%;
-              height: 100%;
-              overflow: hidden;
-              background: #ffffff;
-              font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+        var pairs: [(String, String)] = [
+            ("apiKey", trimmedKey),
+            ("oauthToken", trimmedToken),
+            ("callbackScheme", trimmedScheme),
+            ("state", trimmedState)
+        ]
+        let trimmedAppID = appId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAppID.isEmpty {
+            pairs.append(("appId", trimmedAppID))
+        }
+
+        let encodedFragment = pairs.map { key, value in
+            let k = key.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? key
+            let v = value.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? value
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+
+        components.query = nil
+        components.percentEncodedFragment = encodedFragment
+        return components.url
+    }
+
+    static func parseHostedPickerCallbackURL(
+        _ url: URL,
+        expectedState: String
+    ) -> HostedPickerCallbackResult {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return .error("Received an invalid callback URL from Google Picker.")
+        }
+
+        let queryItems = components.queryItems ?? []
+        let params = Dictionary(
+            queryItems.compactMap { item -> (String, String)? in
+                guard let value = item.value else { return nil }
+                return (item.name, value)
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+
+        let returnedState = params["state"] ?? ""
+        guard !expectedState.isEmpty, returnedState == expectedState else {
+            return .error("Google Picker session verification failed. Please try again.")
+        }
+
+        switch params["action"] {
+        case "cancel":
+            return .cancelled
+        case "error":
+            let message = params["message"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .error((message?.isEmpty == false) ? message! : "Failed to open Google Picker.")
+        case "picked":
+            guard let encodedDocs = params["docs"], !encodedDocs.isEmpty,
+                  let decodedData = decodeBase64URL(encodedDocs),
+                  let rawDocs = (try? JSONSerialization.jsonObject(with: decodedData)) as? [[String: Any]] else {
+                return .error("Could not decode the files selected in Google Picker.")
             }
-            .picker-dialog,
-            .picker.modal-dialog {
-              position: fixed !important;
-              top: 0 !important;
-              left: 0 !important;
-              width: 100% !important;
-              height: 100% !important;
-              max-width: 100% !important;
-              max-height: 100% !important;
-              margin: 0 !important;
-              padding: 0 !important;
-              border: none !important;
-              box-shadow: none !important;
-              transform: none !important;
-            }
-            .picker-dialog-content,
-            .picker-dialog-frame {
-              width: 100% !important;
-              height: 100% !important;
-            }
-            .picker-dialog-bg {
-              display: none !important;
-            }
-            #status {
-              display: flex;
-              align-items: center;
-              justify-content: center;
-              height: 100%;
-              color: #666;
-              font-size: 15px;
-              text-align: center;
-              padding: 24px;
-              box-sizing: border-box;
-            }
-          </style>
-        </head>
-        <body>
-          <div id="status">Loading Google Drive Picker…</div>
-          <script>
-            (function() {
-              const config = \(configJSON);
+            return .picked(parsePickedDocuments(rawDocs))
+        default:
+            return .error("Received an unexpected response from Google Picker.")
+        }
+    }
 
-              function post(payload) {
-                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.drivePicker) {
-                  window.webkit.messageHandlers.drivePicker.postMessage(payload);
-                }
-              }
-
-              window.onApiLoad = function() {
-                gapi.load('picker', {
-                  callback: function() {
-                    try {
-                      const docsView = new google.picker.DocsView(google.picker.ViewId.DOCS)
-                        .setIncludeFolders(true)
-                        .setSelectFolderEnabled(false)
-                        .setMode(google.picker.DocsViewMode.LIST);
-
-                      const builder = new google.picker.PickerBuilder()
-                        .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
-                        .enableFeature(google.picker.Feature.SUPPORT_DRIVES)
-                        .setOAuthToken(config.oauthToken)
-                        .setDeveloperKey(config.apiKey)
-                        .setOrigin(config.origin)
-                        .addView(docsView)
-                        .setTitle('Select Music Files')
-                        .setCallback(function(data) {
-                          const action = data[google.picker.Response.ACTION];
-                          if (action === google.picker.Action.PICKED) {
-                            const docs = (data[google.picker.Response.DOCUMENTS] || []).map(function(doc) {
-                              return {
-                                id: doc[google.picker.Document.ID] || '',
-                                name: doc[google.picker.Document.NAME] || '',
-                                mimeType: doc[google.picker.Document.MIME_TYPE] || '',
-                                sizeBytes: doc[google.picker.Document.SIZE_BYTES] || 0,
-                                lastEditedUtc: doc[google.picker.Document.LAST_EDITED_UTC] || 0,
-                                parentId: doc[google.picker.Document.PARENT_ID] || ''
-                              };
-                            });
-                            post({ action: 'picked', documents: docs });
-                          } else if (action === google.picker.Action.CANCEL) {
-                            post({ action: 'cancel' });
-                          }
-                        });
-
-                      if (config.appId) {
-                        builder.setAppId(config.appId);
-                      }
-
-                      const picker = builder.build();
-                      document.getElementById('status').style.display = 'none';
-                      picker.setVisible(true);
-                      post({ action: 'loaded' });
-                    } catch (err) {
-                      document.getElementById('status').textContent = 'Failed to open Google Picker.';
-                      post({ action: 'error', message: String(err && err.message ? err.message : err) });
-                    }
-                  },
-                  onerror: function() {
-                    document.getElementById('status').textContent = 'Failed to load Google Picker API.';
-                    post({ action: 'error', message: 'Failed to load Google Picker API library.' });
-                  }
-                });
-              };
-
-              const script = document.createElement('script');
-              script.src = 'https://apis.google.com/js/api.js?onload=onApiLoad';
-              script.async = true;
-              script.onerror = function() {
-                document.getElementById('status').textContent = 'Unable to reach Google Picker.';
-                post({ action: 'error', message: 'Unable to load Google Picker script. Check your network connection.' });
-              };
-              document.body.appendChild(script);
-            })();
-          </script>
-        </body>
-        </html>
-        """
+    private static func decodeBase64URL(_ encoded: String) -> Data? {
+        var base64 = encoded
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder > 0 {
+            base64.append(String(repeating: "=", count: 4 - remainder))
+        }
+        return Data(base64Encoded: base64)
     }
 
     // MARK: - Browse & Search (Google Drive REST API v3 via URLSession)

@@ -1055,7 +1055,7 @@ final class FFMiniMusicTests: XCTestCase {
     }
 
     @MainActor
-    func testParsePickedDocumentsFiltersAudioAndBuildsPickerHTML() {
+    func testParsePickedDocumentsAndHostedPickerURLRoundTrip() throws {
         let raw: [[String: Any]] = [
             [
                 "id": "audio-1",
@@ -1078,7 +1078,7 @@ final class FFMiniMusicTests: XCTestCase {
             ],
             [
                 "id": "audio-2",
-                "name": "02 Moonlight.m4a",
+                "name": "02 月光.m4a",
                 "mimeType": "application/octet-stream",
                 "sizeBytes": NSNumber(value: 8_100_000)
             ]
@@ -1091,17 +1091,61 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(parsed.skippedNonAudioCount, 1)
         XCTAssertEqual(parsed.firstParentID, "folder-xyz")
 
-        let html = GoogleDriveService.buildPickerHTML(
-            apiKey: "AIzaKey",
+        // Verify hosted picker URL places OAuth token and API key strictly in the #fragment (never query).
+        let pickerURL = try XCTUnwrap(GoogleDriveService.buildHostedPickerURL(
+            apiKey: "AIzaKey+Test/1=",
             appId: "123456789012",
-            oauthToken: "tok-123",
-            origin: "https://localhost"
+            oauthToken: "ya29.tok+1/2=3",
+            callbackScheme: "com.googleusercontent.apps.123456789012-abc",
+            state: "nonce-42"
+        ))
+        XCTAssertEqual(pickerURL.scheme, "https")
+        XCTAssertEqual(pickerURL.host, "music.ffmini.com")
+        XCTAssertTrue(pickerURL.absoluteString.hasPrefix("https://music.ffmini.com/picker/#"))
+        XCTAssertNil(pickerURL.query)
+        let fragment = try XCTUnwrap(pickerURL.fragment)
+        XCTAssertTrue(fragment.contains("apiKey=AIzaKey%2BTest%2F1%3D"))
+        XCTAssertTrue(fragment.contains("oauthToken=ya29.tok%2B1%2F2%3D3"))
+        XCTAssertTrue(fragment.contains("appId=123456789012"))
+        XCTAssertTrue(fragment.contains("state=nonce-42"))
+
+        // Verify base64url UTF-8 callback parsing (including CJK titles), state verification, cancel, and error.
+        let jsonData = try JSONSerialization.data(withJSONObject: raw)
+        let base64URL = jsonData.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+
+        let pickedCallback = try XCTUnwrap(URL(
+            string: "com.googleusercontent.apps.123456789012-abc://picker?action=picked&state=nonce-42&docs=\(base64URL)"
+        ))
+        XCTAssertEqual(
+            GoogleDriveService.parseHostedPickerCallbackURL(pickedCallback, expectedState: "nonce-42"),
+            .picked(parsed)
         )
-        XCTAssertTrue(html.contains("\"apiKey\":\"AIzaKey\""))
-        XCTAssertTrue(html.contains("\"appId\":\"123456789012\""))
-        XCTAssertTrue(html.contains("\"oauthToken\":\"tok-123\""))
-        XCTAssertTrue(html.contains("MULTISELECT_ENABLED"))
-        XCTAssertTrue(html.contains("setIncludeFolders(true)"))
+
+        // Mismatched state is rejected.
+        if case .error = GoogleDriveService.parseHostedPickerCallbackURL(pickedCallback, expectedState: "wrong-state") {
+            // expected
+        } else {
+            XCTFail("Expected state mismatch to fail")
+        }
+
+        let cancelCallback = try XCTUnwrap(URL(
+            string: "com.googleusercontent.apps.123456789012-abc://picker?action=cancel&state=nonce-42"
+        ))
+        XCTAssertEqual(
+            GoogleDriveService.parseHostedPickerCallbackURL(cancelCallback, expectedState: "nonce-42"),
+            .cancelled
+        )
+
+        let errorCallback = try XCTUnwrap(URL(
+            string: "com.googleusercontent.apps.123456789012-abc://picker?action=error&state=nonce-42&message=Picker%20failed"
+        ))
+        XCTAssertEqual(
+            GoogleDriveService.parseHostedPickerCallbackURL(errorCallback, expectedState: "nonce-42"),
+            .error("Picker failed")
+        )
     }
 
     @MainActor

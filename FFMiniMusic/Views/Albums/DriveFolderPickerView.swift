@@ -1,5 +1,6 @@
+import AuthenticationServices
 import SwiftUI
-import WebKit
+import UIKit
 
 struct DriveFolderPickerSheet: View {
     /// When set, picked audio files are added directly to this existing Drive album.
@@ -9,9 +10,9 @@ struct DriveFolderPickerSheet: View {
     @Environment(GoogleDriveService.self) private var driveService
     @Environment(\.dismiss) private var dismiss
 
-    @State private var phase: PickerPhase = .preparing
-    @State private var pickerReloadID = UUID()
-    @State private var isPickerWebLoading = true
+    @State private var phase: PickerPhase = .launching
+    @State private var launchID = UUID()
+    @State private var sessionController = GoogleDrivePickerSessionController()
     @State private var pickedAudioItems: [DriveItem] = []
     @State private var skippedNonAudioCount = 0
     @State private var destinationMode: DestinationMode = .newAlbum
@@ -21,8 +22,7 @@ struct DriveFolderPickerSheet: View {
     @State private var alertMessage: String?
 
     private enum PickerPhase {
-        case preparing
-        case picking(accessToken: String)
+        case launching
         case confirmAlbum
         case failed(String)
     }
@@ -65,6 +65,9 @@ struct DriveFolderPickerSheet: View {
                 }
             }
         }
+        .onDisappear {
+            sessionController.cancel()
+        }
         .alert("Google Drive Picker", isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } }
@@ -79,41 +82,33 @@ struct DriveFolderPickerSheet: View {
     private var pickerFlowContent: some View {
         Group {
             switch phase {
-            case .preparing:
-                ProgressView("Connecting to Google Drive…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .task(id: pickerReloadID) {
-                        await preparePicker()
+            case .launching:
+                VStack(spacing: 18) {
+                    ProgressView()
+                        .controlSize(.large)
+
+                    VStack(spacing: 6) {
+                        Text(isSaving ? "Saving songs…" : "Opening Google Drive Picker…")
+                            .font(.headline)
+                        Text("Google Picker opens in a secure system browser sheet so it can reuse your Google sign-in session.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
                     }
 
-            case .picking(let accessToken):
-                ZStack {
-                    GoogleDrivePickerWebView(
-                        apiKey: googleAuth.config.googlePickerAPIKey,
-                        appId: googleAuth.config.googleAppID,
-                        oauthToken: accessToken,
-                        onLoaded: {
-                            isPickerWebLoading = false
-                        },
-                        onPicked: { rawDocs in
-                            Task { await handlePickedDocuments(rawDocs) }
-                        },
-                        onCancel: {
-                            dismiss()
-                        },
-                        onError: { message in
-                            isPickerWebLoading = false
-                            phase = .failed(message)
+                    if !isSaving {
+                        Button("Open Google Picker") {
+                            launchID = UUID()
                         }
-                    )
-                    .id(pickerReloadID)
-
-                    if isPickerWebLoading || isSaving {
-                        ProgressView(isSaving ? "Saving songs…" : "Loading Google Picker…")
-                            .padding(20)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+                        .buttonStyle(.borderedProminent)
+                        .padding(.top, 4)
                     }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemGroupedBackground))
+                .task(id: launchID) {
+                    await launchHostedPicker()
                 }
 
             case .confirmAlbum:
@@ -126,8 +121,8 @@ struct DriveFolderPickerSheet: View {
                     Text(message)
                 } actions: {
                     Button("Try Again") {
-                        pickerReloadID = UUID()
-                        phase = .preparing
+                        phase = .launching
+                        launchID = UUID()
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -137,8 +132,11 @@ struct DriveFolderPickerSheet: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { dismiss() }
-                    .disabled(isSaving)
+                Button("Cancel") {
+                    sessionController.cancel()
+                    dismiss()
+                }
+                .disabled(isSaving)
             }
             if case .confirmAlbum = phase {
                 ToolbarItem(placement: .confirmationAction) {
@@ -241,8 +239,8 @@ struct DriveFolderPickerSheet: View {
 
             Section {
                 Button {
-                    pickerReloadID = UUID()
-                    phase = .preparing
+                    phase = .launching
+                    launchID = UUID()
                 } label: {
                     Label("Pick Different Files", systemImage: "arrow.uturn.backward")
                 }
@@ -295,22 +293,53 @@ struct DriveFolderPickerSheet: View {
 
     // MARK: - Actions
 
-    private func preparePicker() async {
-        isPickerWebLoading = true
+    private func launchHostedPicker() async {
         do {
-            let token = try await driveService.validAccessTokenForPicker()
-            phase = .picking(accessToken: token)
+            let accessToken = try await driveService.validAccessTokenForPicker()
+            let callbackScheme = googleAuth.config.expectedReversedClientID
+            let state = UUID().uuidString
+
+            guard let pickerURL = GoogleDriveService.buildHostedPickerURL(
+                apiKey: googleAuth.config.googlePickerAPIKey,
+                appId: googleAuth.config.googleAppID,
+                oauthToken: accessToken,
+                callbackScheme: callbackScheme,
+                state: state
+            ) else {
+                phase = .failed("Google Picker configuration is incomplete. Check your Google Client ID and Picker API key.")
+                return
+            }
+
+            // Brief pause so SwiftUI finishes presenting the sheet before ASWebAuthenticationSession attaches.
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+
+            let callbackURL = try await sessionController.start(
+                url: pickerURL,
+                callbackScheme: callbackScheme
+            )
+
+            switch GoogleDriveService.parseHostedPickerCallbackURL(callbackURL, expectedState: state) {
+            case .picked(let parsed):
+                await handlePickedResult(parsed)
+            case .cancelled:
+                dismiss()
+            case .error(let message):
+                phase = .failed(message)
+            }
+        } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+            dismiss()
+        } catch is CancellationError {
+            return
         } catch {
             phase = .failed(error.localizedDescription)
         }
     }
 
-    private func handlePickedDocuments(_ rawDocs: [[String: Any]]) async {
-        let parsed = GoogleDriveService.parsePickedDocuments(rawDocs)
+    private func handlePickedResult(_ parsed: GoogleDriveService.PickedDocumentsResult) async {
         guard !parsed.audioItems.isEmpty else {
             alertMessage = "No supported audio files were selected. Please choose MP3, M4A, AAC, FLAC, WAV, or AIFF files."
-            pickerReloadID = UUID()
-            phase = .preparing
+            phase = .failed("No supported audio files were selected. Tap Try Again to pick MP3, M4A, AAC, FLAC, WAV, or AIFF files.")
             return
         }
 
@@ -370,140 +399,79 @@ struct DriveFolderPickerSheet: View {
     }
 }
 
-// MARK: - Google Picker WKWebView Wrapper
+// MARK: - ASWebAuthenticationSession Presenter for Hosted Google Picker
 
-private struct GoogleDrivePickerWebView: UIViewRepresentable {
-    static let messageHandlerName = "drivePicker"
-    static let pickerOrigin = "https://localhost"
+@MainActor
+private final class GoogleDrivePickerSessionController: NSObject, ASWebAuthenticationPresentationContextProviding {
+    private var activeSession: ASWebAuthenticationSession?
+    private var pendingFinish: ((Result<URL, Error>) -> Void)?
 
-    let apiKey: String
-    let appId: String
-    let oauthToken: String
-    let onLoaded: () -> Void
-    let onPicked: ([[String: Any]]) -> Void
-    let onCancel: () -> Void
-    let onError: (String) -> Void
+    func start(url: URL, callbackScheme: String) async throws -> URL {
+        cancel()
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
-            onLoaded: onLoaded,
-            onPicked: onPicked,
-            onCancel: onCancel,
-            onError: onError
-        )
-    }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let contentController = WKUserContentController()
-        contentController.add(context.coordinator, name: Self.messageHandlerName)
-
-        let config = WKWebViewConfiguration()
-        config.userContentController = contentController
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-
-        let webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
-        webView.isOpaque = false
-        webView.backgroundColor = .systemBackground
-        webView.scrollView.bounces = false
-
-        let html = GoogleDriveService.buildPickerHTML(
-            apiKey: apiKey,
-            appId: appId,
-            oauthToken: oauthToken,
-            origin: Self.pickerOrigin
-        )
-        webView.loadHTMLString(html, baseURL: URL(string: Self.pickerOrigin))
-        return webView
-    }
-
-    func updateUIView(_ uiView: WKWebView, context: Context) {
-        context.coordinator.onLoaded = onLoaded
-        context.coordinator.onPicked = onPicked
-        context.coordinator.onCancel = onCancel
-        context.coordinator.onError = onError
-    }
-
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        uiView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageHandlerName)
-        uiView.navigationDelegate = nil
-        uiView.uiDelegate = nil
-    }
-
-    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
-        var onLoaded: () -> Void
-        var onPicked: ([[String: Any]]) -> Void
-        var onCancel: () -> Void
-        var onError: (String) -> Void
-
-        init(
-            onLoaded: @escaping () -> Void,
-            onPicked: @escaping ([[String: Any]]) -> Void,
-            onCancel: @escaping () -> Void,
-            onError: @escaping (String) -> Void
-        ) {
-            self.onLoaded = onLoaded
-            self.onPicked = onPicked
-            self.onCancel = onCancel
-            self.onError = onError
-        }
-
-        func userContentController(
-            _ userContentController: WKUserContentController,
-            didReceive message: WKScriptMessage
-        ) {
-            guard message.name == GoogleDrivePickerWebView.messageHandlerName,
-                  let body = message.body as? [String: Any],
-                  let action = body["action"] as? String else {
-                return
+        return try await withCheckedThrowingContinuation { continuation in
+            var hasResumed = false
+            let finish: (Result<URL, Error>) -> Void = { [weak self] result in
+                guard !hasResumed else { return }
+                hasResumed = true
+                self?.pendingFinish = nil
+                self?.activeSession = nil
+                continuation.resume(with: result)
             }
+            self.pendingFinish = finish
 
-            Task { @MainActor in
-                switch action {
-                case "loaded":
-                    self.onLoaded()
-                case "picked":
-                    let docs = (body["documents"] as? [[String: Any]]) ?? []
-                    self.onPicked(docs)
-                case "cancel":
-                    self.onCancel()
-                case "error":
-                    let msg = (body["message"] as? String) ?? "Failed to open Google Picker."
-                    self.onError(msg)
-                default:
-                    break
+            let session = ASWebAuthenticationSession(
+                url: url,
+                callbackURLScheme: callbackScheme
+            ) { callbackURL, error in
+                Task { @MainActor in
+                    if let callbackURL {
+                        finish(.success(callbackURL))
+                    } else if let error {
+                        finish(.failure(error))
+                    } else {
+                        finish(.failure(ASWebAuthenticationSessionError(.canceledLogin)))
+                    }
                 }
             }
-        }
 
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            let nsError = error as NSError
-            guard nsError.code != NSURLErrorCancelled else { return }
-            Task { @MainActor in
-                self.onError(error.localizedDescription)
+            // Share Safari's cookie store so Google Picker reuses the Google account session from GIDSignIn.
+            session.prefersEphemeralWebBrowserSession = false
+            session.presentationContextProvider = self
+            self.activeSession = session
+
+            if !session.start() {
+                finish(.failure(GoogleDriveService.DriveError.invalidRequestURL))
             }
         }
+    }
 
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            let nsError = error as NSError
-            guard nsError.code != NSURLErrorCancelled else { return }
-            Task { @MainActor in
-                self.onError(error.localizedDescription)
-            }
-        }
+    func cancel() {
+        activeSession?.cancel()
+        pendingFinish?(.failure(ASWebAuthenticationSessionError(.canceledLogin)))
+        pendingFinish = nil
+        activeSession = nil
+    }
 
-        func webView(
-            _ webView: WKWebView,
-            createWebViewWith configuration: WKWebViewConfiguration,
-            for navigationAction: WKNavigationAction,
-            windowFeatures: WKWindowFeatures
-        ) -> WKWebView? {
-            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-                webView.load(URLRequest(url: url))
-            }
-            return nil
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let activeScenes = scenes.filter { $0.activationState == .foregroundActive }
+        let candidateScenes = activeScenes.isEmpty ? scenes : activeScenes
+
+        if let keyWindow = candidateScenes
+            .flatMap(\.windows)
+            .first(where: { $0.isKeyWindow && !$0.isHidden }) {
+            return keyWindow
         }
+        if let firstWindow = candidateScenes
+            .flatMap(\.windows)
+            .first(where: { !$0.isHidden }) {
+            return firstWindow
+        }
+        if let scene = candidateScenes.first {
+            return ASPresentationAnchor(windowScene: scene)
+        }
+        return ASPresentationAnchor()
     }
 }
