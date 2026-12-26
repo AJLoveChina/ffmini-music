@@ -1,6 +1,8 @@
+import CryptoKit
 import Foundation
 import GoogleSignIn
 import Observation
+import Security
 
 enum DriveQueryBuilder {
     private static let audioExtensionsForQuery = ["mp3", "m4a", "flac", "wav", "aac", "aiff", "alac"]
@@ -45,10 +47,11 @@ struct DriveFileListResponse: Decodable, Sendable {
         let size: Int64?
         let modifiedTime: String?
         let fileExtension: String?
+        let parents: [String]?
         let trashed: Bool?
 
         private enum CodingKeys: String, CodingKey {
-            case id, name, mimeType, size, modifiedTime, fileExtension, trashed
+            case id, name, mimeType, size, modifiedTime, fileExtension, parents, trashed
         }
 
         init(from decoder: Decoder) throws {
@@ -58,6 +61,7 @@ struct DriveFileListResponse: Decodable, Sendable {
             self.mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType)
             self.modifiedTime = try container.decodeIfPresent(String.self, forKey: .modifiedTime)
             self.fileExtension = try container.decodeIfPresent(String.self, forKey: .fileExtension)
+            self.parents = try container.decodeIfPresent([String].self, forKey: .parents)
             self.trashed = try container.decodeIfPresent(Bool.self, forKey: .trashed)
 
             if let intVal = try? container.decodeIfPresent(Int64.self, forKey: .size) {
@@ -491,24 +495,273 @@ final class GoogleDriveService: DriveAudioResolving {
         return updated
     }
 
-    private func fetchFileMetadata(fileId: String) async throws -> DriveFileListResponse.RawFile {
+    private func fetchFileMetadata(
+        fileId: String,
+        overrideAccessToken: String? = nil
+    ) async throws -> DriveFileListResponse.RawFile {
         let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
         guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)") else {
             throw DriveError.invalidRequestURL
         }
         components.queryItems = [
-            URLQueryItem(name: "fields", value: "id,name,mimeType,size,modifiedTime,fileExtension,trashed"),
+            URLQueryItem(name: "fields", value: "id,name,mimeType,size,modifiedTime,fileExtension,parents,trashed"),
             URLQueryItem(name: "supportsAllDrives", value: "true")
         ]
         guard let url = components.url else {
             throw DriveError.invalidRequestURL
         }
 
-        let data = try await performAuthorizedDataRequest(url: url)
+        let data = try await performAuthorizedDataRequest(url: url, overrideAccessToken: overrideAccessToken)
         return try JSONDecoder().decode(DriveFileListResponse.RawFile.self, from: data)
     }
 
-    // MARK: - Hosted Google Picker URL & Callback Helpers
+    // MARK: - First-Party Mobile OAuth Google Picker (trigger_onepick)
+
+    static let googleOAuthAuthorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
+    static let googleOAuthTokenEndpoint = "https://oauth2.googleapis.com/token"
+
+    struct PKCEPair: Equatable, Sendable {
+        let verifier: String
+        let challenge: String
+    }
+
+    enum MobileOAuthPickerCallbackResult: Equatable, Sendable {
+        case picked(code: String, fileIDs: [String])
+        case cancelled
+        case error(String)
+    }
+
+    private struct OAuthTokenExchangeResponse: Decodable {
+        let accessToken: String?
+        let error: String?
+        let errorDescription: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case accessToken = "access_token"
+            case error
+            case errorDescription = "error_description"
+        }
+    }
+
+    static func generatePKCEPair() -> PKCEPair {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let rawData: Data
+        if status == errSecSuccess {
+            rawData = Data(bytes)
+        } else {
+            rawData = Data((UUID().uuidString + UUID().uuidString).utf8)
+        }
+        let verifier = encodeBase64URL(rawData)
+        return PKCEPair(verifier: verifier, challenge: pkceChallenge(for: verifier))
+    }
+
+    static func pkceChallenge(for verifier: String) -> String {
+        let digest = SHA256.hash(data: Data(verifier.utf8))
+        return encodeBase64URL(Data(digest))
+    }
+
+    static func mobileOAuthPickerRedirectURI(forReversedClientID reversedClientID: String) -> String {
+        let trimmed = reversedClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return "\(trimmed):/oauth2redirect/picker"
+    }
+
+    /// Builds Google's official first-party mobile/desktop OAuth Picker URL (`trigger_onepick=true`)
+    /// so `ASWebAuthenticationSession` navigates directly to `accounts.google.com` without any
+    /// cross-origin iframe (avoiding Safari ITP third-party cookie blocks on iOS).
+    static func buildMobileOAuthPickerURL(
+        clientID: String,
+        reversedClientID: String,
+        state: String,
+        codeChallenge: String,
+        loginHint: String? = nil
+    ) -> URL? {
+        let trimmedClientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let redirectURI = mobileOAuthPickerRedirectURI(forReversedClientID: reversedClientID)
+        let trimmedState = state.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedChallenge = codeChallenge.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedClientID.isEmpty,
+              !redirectURI.isEmpty,
+              !trimmedState.isEmpty,
+              !trimmedChallenge.isEmpty,
+              var components = URLComponents(string: googleOAuthAuthorizationEndpoint) else {
+            return nil
+        }
+
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "client_id", value: trimmedClientID),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "scope", value: GoogleAuthService.driveFileScope),
+            URLQueryItem(name: "prompt", value: "consent"),
+            URLQueryItem(name: "trigger_onepick", value: "true"),
+            URLQueryItem(name: "allow_multiple", value: "true"),
+            URLQueryItem(name: "code_challenge", value: trimmedChallenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: trimmedState)
+        ]
+
+        if let hint = loginHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            queryItems.append(URLQueryItem(name: "login_hint", value: hint))
+        }
+
+        components.queryItems = queryItems
+        return components.url
+    }
+
+    static func parseMobileOAuthPickerCallbackURL(
+        _ url: URL,
+        expectedState: String
+    ) -> MobileOAuthPickerCallbackResult {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return .error("Received an invalid callback URL from Google Drive.")
+        }
+
+        let queryItems = components.queryItems ?? []
+        let params = Dictionary(
+            queryItems.compactMap { item -> (String, String)? in
+                guard let value = item.value else { return nil }
+                return (item.name, value)
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+
+        let returnedState = params["state"] ?? ""
+        guard !expectedState.isEmpty, returnedState == expectedState else {
+            return .error("Google Picker session verification failed. Please try again.")
+        }
+
+        if let error = params["error"]?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
+            if error == "access_denied" {
+                return .cancelled
+            }
+            let detail = params["error_description"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .error((detail?.isEmpty == false) ? detail! : "Google Picker returned an error (\(error)).")
+        }
+
+        guard let code = params["code"]?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty else {
+            return .error("Google did not return an authorization code. Please try again.")
+        }
+
+        var fileIDs: [String] = []
+        var seen = Set<String>()
+        for item in queryItems where item.name == "picked_file_ids" {
+            guard let rawValue = item.value else { continue }
+            for part in rawValue.split(separator: ",") {
+                let id = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !id.isEmpty, seen.insert(id).inserted {
+                    fileIDs.append(id)
+                }
+            }
+        }
+
+        return .picked(code: code, fileIDs: fileIDs)
+    }
+
+    /// Exchanges the PKCE authorization code returned by `trigger_onepick=true` at Google's token endpoint
+    /// so the newly selected `drive.file` grants are finalized and returns a fresh access token.
+    func exchangePickerAuthorizationCode(
+        code: String,
+        clientID: String,
+        redirectURI: String,
+        codeVerifier: String
+    ) async throws -> String {
+        guard let tokenURL = URL(string: Self.googleOAuthTokenEndpoint) else {
+            throw DriveError.invalidRequestURL
+        }
+
+        let formPairs: [(String, String)] = [
+            ("client_id", clientID),
+            ("code", code),
+            ("code_verifier", codeVerifier),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", redirectURI)
+        ]
+        let formBody = formPairs.map { key, value in
+            let k = key.addingPercentEncoding(withAllowedCharacters: Self.rfc3986Unreserved) ?? key
+            let v = value.addingPercentEncoding(withAllowedCharacters: Self.rfc3986Unreserved) ?? value
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+
+        var request = URLRequest(url: tokenURL)
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 30
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = Data(formBody.utf8)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw DriveError.invalidResponse
+        }
+
+        let decoded = try? JSONDecoder().decode(OAuthTokenExchangeResponse.self, from: data)
+        guard (200...299).contains(http.statusCode),
+              let token = decoded?.accessToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty else {
+            let detail = decoded?.errorDescription ?? decoded?.error ?? "Token exchange failed (HTTP \(http.statusCode))."
+            throw DriveError.apiError(statusCode: http.statusCode, message: detail)
+        }
+
+        return token
+    }
+
+    /// Fetches Drive v3 metadata for each file ID returned by Google's mobile OAuth Picker (`picked_file_ids`).
+    func resolvePickedFileIDs(
+        _ fileIDs: [String],
+        accessToken: String? = nil
+    ) async throws -> PickedDocumentsResult {
+        var audioItems: [DriveItem] = []
+        var skippedCount = 0
+        var firstParentID: String?
+        var seenIDs = Set<String>()
+        var succeededCount = 0
+        var lastError: Error?
+
+        for rawID in fileIDs {
+            let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seenIDs.insert(id).inserted else { continue }
+
+            do {
+                let raw = try await fetchFileMetadata(fileId: id, overrideAccessToken: accessToken)
+                succeededCount += 1
+                guard raw.trashed != true, let item = raw.toDriveItem() else { continue }
+                if item.isAudio {
+                    audioItems.append(item)
+                    if firstParentID == nil,
+                       let parent = raw.parents?.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !parent.isEmpty {
+                        firstParentID = parent
+                    }
+                } else {
+                    skippedCount += 1
+                }
+            } catch {
+                lastError = error
+            }
+        }
+
+        if !seenIDs.isEmpty && succeededCount == 0, let lastError {
+            throw lastError
+        }
+
+        return PickedDocumentsResult(
+            audioItems: audioItems,
+            skippedNonAudioCount: skippedCount,
+            firstParentID: firstParentID
+        )
+    }
+
+    private static func encodeBase64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    // MARK: - Hosted Google Picker URL & Callback Helpers (Legacy Web Fallback)
 
     static let hostedPickerBaseURL = URL(string: "https://music.ffmini.com/picker/")!
 
@@ -1103,8 +1356,17 @@ final class GoogleDriveService: DriveAudioResolving {
         return token
     }
 
-    private func performAuthorizedDataRequest(url: URL, allowRetry: Bool = true) async throws -> Data {
-        let token = try await validAccessToken()
+    private func performAuthorizedDataRequest(
+        url: URL,
+        allowRetry: Bool = true,
+        overrideAccessToken: String? = nil
+    ) async throws -> Data {
+        let token: String
+        if let overrideAccessToken, !overrideAccessToken.isEmpty {
+            token = overrideAccessToken
+        } else {
+            token = try await validAccessToken()
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -1118,7 +1380,7 @@ final class GoogleDriveService: DriveAudioResolving {
         }
 
         if http.statusCode == 401 && allowRetry {
-            return try await performAuthorizedDataRequest(url: url, allowRetry: false)
+            return try await performAuthorizedDataRequest(url: url, allowRetry: false, overrideAccessToken: nil)
         }
 
         guard (200...299).contains(http.statusCode) else {

@@ -19,6 +19,7 @@ struct DriveFolderPickerSheet: View {
     @State private var newAlbumName = ""
     @State private var selectedExistingAlbumID: String?
     @State private var isSaving = false
+    @State private var isLoadingSelection = false
     @State private var alertMessage: String?
 
     private enum PickerPhase {
@@ -45,15 +46,6 @@ struct DriveFolderPickerSheet: View {
                 if !googleAuth.isSignedIn || !googleAuth.hasDriveScope {
                     GoogleSignInPromptView()
                         .navigationTitle("Google Drive")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("Close") { dismiss() }
-                            }
-                        }
-                } else if !googleAuth.config.isGooglePickerConfigured {
-                    pickerAPIKeySetupView
-                        .navigationTitle("Google Drive Picker")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
@@ -88,16 +80,16 @@ struct DriveFolderPickerSheet: View {
                         .controlSize(.large)
 
                     VStack(spacing: 6) {
-                        Text(isSaving ? "Saving songs…" : "Opening Google Drive Picker…")
+                        Text(launchingTitleText)
                             .font(.headline)
-                        Text("Google Picker opens in a secure system browser sheet so it can reuse your Google sign-in session.")
+                        Text(launchingSubtitleText)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 28)
                     }
 
-                    if !isSaving {
+                    if !isSaving && !isLoadingSelection {
                         Button("Open Google Picker") {
                             launchID = UUID()
                         }
@@ -108,7 +100,7 @@ struct DriveFolderPickerSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(.systemGroupedBackground))
                 .task(id: launchID) {
-                    await launchHostedPicker()
+                    await launchMobileOAuthPicker()
                 }
 
             case .confirmAlbum:
@@ -148,6 +140,23 @@ struct DriveFolderPickerSheet: View {
                 }
             }
         }
+    }
+
+    private var launchingTitleText: String {
+        if isSaving {
+            return "Saving songs…"
+        }
+        if isLoadingSelection {
+            return "Loading selected songs…"
+        }
+        return "Opening Google Drive Picker…"
+    }
+
+    private var launchingSubtitleText: String {
+        if isLoadingSelection {
+            return "Fetching audio details from Google Drive for the files you selected."
+        }
+        return "Google Drive opens directly in a secure system browser sheet so you can pick specific audio files with minimal per-file access."
     }
 
     private var navigationTitleText: String {
@@ -257,56 +266,25 @@ struct DriveFolderPickerSheet: View {
         }
     }
 
-    private var pickerAPIKeySetupView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Label("Google Picker API Key Required", systemImage: "key.fill")
-                    .font(.headline)
-                    .foregroundStyle(.orange)
-
-                Text("FFMini Music uses Google Drive's minimal per-file permission (drive.file), so it never requests access to all of your Drive files. Selecting music files uses Google's official Picker.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("1. Open Google Cloud Console → APIs & Services → Library and enable Google Picker API.")
-                    Text("2. Go to Credentials → Create Credentials → API key (restrict it to Google Picker API).")
-                    Text("3. Add GOOGLE_PICKER_API_KEY = <your-key> in FFMiniMusic/Config/Secrets.xcconfig and rebuild.")
-                }
-                .font(.caption)
-                .foregroundStyle(.primary)
-
-                Text("See README.md for the full setup guide.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(20)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(.orange.opacity(0.4), lineWidth: 1)
-            )
-            .padding(20)
-        }
-        .background(Color(.systemGroupedBackground))
-    }
-
     // MARK: - Actions
 
-    private func launchHostedPicker() async {
+    private func launchMobileOAuthPicker() async {
+        isLoadingSelection = false
         do {
-            let accessToken = try await driveService.validAccessTokenForPicker()
+            let clientID = googleAuth.config.googleClientID
             let callbackScheme = googleAuth.config.expectedReversedClientID
+            let redirectURI = GoogleDriveService.mobileOAuthPickerRedirectURI(forReversedClientID: callbackScheme)
             let state = UUID().uuidString
+            let pkce = GoogleDriveService.generatePKCEPair()
 
-            guard let pickerURL = GoogleDriveService.buildHostedPickerURL(
-                apiKey: googleAuth.config.googlePickerAPIKey,
-                appId: googleAuth.config.googleAppID,
-                oauthToken: accessToken,
-                callbackScheme: callbackScheme,
-                state: state
+            guard let pickerURL = GoogleDriveService.buildMobileOAuthPickerURL(
+                clientID: clientID,
+                reversedClientID: callbackScheme,
+                state: state,
+                codeChallenge: pkce.challenge,
+                loginHint: googleAuth.userEmail
             ) else {
-                phase = .failed("Google Picker configuration is incomplete. Check your Google Client ID and Picker API key.")
+                phase = .failed("Google OAuth configuration is incomplete. Check your Google Client ID.")
                 return
             }
 
@@ -319,11 +297,32 @@ struct DriveFolderPickerSheet: View {
                 callbackScheme: callbackScheme
             )
 
-            switch GoogleDriveService.parseHostedPickerCallbackURL(callbackURL, expectedState: state) {
-            case .picked(let parsed):
+            switch GoogleDriveService.parseMobileOAuthPickerCallbackURL(callbackURL, expectedState: state) {
+            case .picked(let code, let fileIDs):
+                isLoadingSelection = true
+                defer { isLoadingSelection = false }
+
+                let pickerAccessToken = try await driveService.exchangePickerAuthorizationCode(
+                    code: code,
+                    clientID: clientID,
+                    redirectURI: redirectURI,
+                    codeVerifier: pkce.verifier
+                )
+
+                guard !fileIDs.isEmpty else {
+                    phase = .failed("No files were selected in Google Drive. Tap Try Again to choose audio files.")
+                    return
+                }
+
+                let parsed = try await driveService.resolvePickedFileIDs(
+                    fileIDs,
+                    accessToken: pickerAccessToken
+                )
                 await handlePickedResult(parsed)
+
             case .cancelled:
                 dismiss()
+
             case .error(let message):
                 phase = .failed(message)
             }
@@ -332,6 +331,7 @@ struct DriveFolderPickerSheet: View {
         } catch is CancellationError {
             return
         } catch {
+            isLoadingSelection = false
             phase = .failed(error.localizedDescription)
         }
     }

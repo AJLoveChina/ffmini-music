@@ -119,9 +119,9 @@ struct SettingsView: View {
                         Text(googleAuth.isConfigured ? "Configured" : "Placeholder")
                             .foregroundStyle(googleAuth.isConfigured ? .green : .orange)
                     }
-                    LabeledContent("Google Picker API Key") {
-                        Text(googleAuth.config.isGooglePickerConfigured ? "Configured" : "Placeholder")
-                            .foregroundStyle(googleAuth.config.isGooglePickerConfigured ? .green : .orange)
+                    LabeledContent("Google Drive Picker") {
+                        Text(googleAuth.isConfigured ? "Direct OAuth (First-Party)" : "Requires Client ID")
+                            .foregroundStyle(googleAuth.isConfigured ? .green : .orange)
                     }
                 }
 

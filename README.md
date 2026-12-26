@@ -10,7 +10,7 @@ A 100% native SwiftUI iOS music player (iOS 17+) that plays music from your loca
   - Automatic metadata & embedded album artwork extraction (`AVAsset`).
 - **Google Drive Music (Client-Side OAuth, No Backend)**
   - Pure on-device Google Sign-In using `GoogleSignIn-iOS` (OAuth 2.0 + PKCE).
-  - Minimal non-restricted `drive.file` scope + Google Picker (launched via `ASWebAuthenticationSession` at `https://music.ffmini.com/picker/`, reusing Safari's sign-in session with client-side `#hash` parameters and no backend) — FFMini Music only accesses audio files you explicitly select.
+  - Minimal non-restricted `drive.file` scope + Google's first-party mobile OAuth Drive Picker (`accounts.google.com/o/oauth2/v2/auth` with `trigger_onepick=true` + PKCE launched directly in `ASWebAuthenticationSession`, avoiding third-party iframe cookie blocks on iOS Safari) — FFMini Music only accesses audio files you explicitly select.
   - Supports streaming with **cache-on-play**, **Save for Offline** playback, and confirmed deletion from Google Drive via the **Deleted** album.
 - **Native iOS Playback**
   - Background audio (`AVAudioSession` `.playback` category + `UIBackgroundModes: audio`).
@@ -32,18 +32,17 @@ Google Sign-In for iOS uses an **iOS OAuth 2.0 Client ID** with PKCE and a custo
    - Choose **External** (or Internal for Google Workspace).
    - Add the non-sensitive scope `https://www.googleapis.com/auth/drive.file` (minimal per-file access — no restricted scopes required).
    - Under **Test users**, add the Google account(s) you'll sign in with during development.
-4. Create an **iOS OAuth Client ID** and a **Google Picker API Key**:
+4. Create an **iOS OAuth Client ID**:
    - Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID**.
    - Set **Application type** to **iOS** and **Bundle ID** to `com.ffmini.music`.
    - Copy the generated **Client ID** (`1234567890-abcdefg.apps.googleusercontent.com`) and **Reversed Client ID** (`com.googleusercontent.apps.1234567890-abcdefg`).
-   - Also click **Create Credentials → API key** (under **API restrictions**, restrict it to **Google Picker API**) and copy the API key.
+   - *(Optional, legacy web picker only)* You do **not** need a Google Picker API key for the iOS first-party OAuth Picker (`trigger_onepick=true`).
 5. Paste the values into `FFMiniMusic/Config/Secrets.xcconfig`:
    ```xcconfig
    GOOGLE_CLIENT_ID = 1234567890-abcdefg.apps.googleusercontent.com
    GOOGLE_REVERSED_CLIENT_ID = com.googleusercontent.apps.1234567890-abcdefg
-   GOOGLE_PICKER_API_KEY = AIzaSyYourPickerApiKey
    ```
-   `Info.plist` automatically reads `$(GOOGLE_CLIENT_ID)`, `$(GOOGLE_REVERSED_CLIENT_ID)`, and `$(GOOGLE_PICKER_API_KEY)`.
+   `Info.plist` automatically reads `$(GOOGLE_CLIENT_ID)` and `$(GOOGLE_REVERSED_CLIENT_ID)`.
 
 > **Note:** Until you add your Google Client ID, Local Files and Apple Music work immediately, and the Google Drive tab displays a setup reminder instead of crashing.
 

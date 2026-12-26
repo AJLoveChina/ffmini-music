@@ -1202,6 +1202,178 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(refreshed.items.map(\.id), ["f1"])
         XCTAssertEqual(refreshed.items.first?.displayTitle, "01 Renamed")
     }
+
+    @MainActor
+    func testMobileOAuthPickerURLPKCEAndCallbackParsing() throws {
+        // RFC 7636 Appendix B test vector for PKCE S256 challenge.
+        let rfcVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        XCTAssertEqual(
+            GoogleDriveService.pkceChallenge(for: rfcVerifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        )
+
+        let pkce = GoogleDriveService.generatePKCEPair()
+        XCTAssertGreaterThanOrEqual(pkce.verifier.count, 43)
+        XCTAssertEqual(pkce.challenge, GoogleDriveService.pkceChallenge(for: pkce.verifier))
+
+        let clientID = "123456789012-abc.apps.googleusercontent.com"
+        let reversed = "com.googleusercontent.apps.123456789012-abc"
+        let authURL = try XCTUnwrap(GoogleDriveService.buildMobileOAuthPickerURL(
+            clientID: clientID,
+            reversedClientID: reversed,
+            state: "state-99",
+            codeChallenge: pkce.challenge,
+            loginHint: "listener@example.com"
+        ))
+        XCTAssertEqual(authURL.scheme, "https")
+        XCTAssertEqual(authURL.host, "accounts.google.com")
+        XCTAssertEqual(authURL.path, "/o/oauth2/v2/auth")
+
+        let queryMap = Dictionary(
+            uniqueKeysWithValues: (URLComponents(url: authURL, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                .compactMap { item -> (String, String)? in
+                    guard let value = item.value else { return nil }
+                    return (item.name, value)
+                }
+        )
+        XCTAssertEqual(queryMap["client_id"], clientID)
+        XCTAssertEqual(queryMap["redirect_uri"], "\(reversed):/oauth2redirect/picker")
+        XCTAssertEqual(queryMap["response_type"], "code")
+        XCTAssertEqual(queryMap["scope"], "https://www.googleapis.com/auth/drive.file")
+        XCTAssertEqual(queryMap["prompt"], "consent")
+        XCTAssertEqual(queryMap["trigger_onepick"], "true")
+        XCTAssertEqual(queryMap["allow_multiple"], "true")
+        XCTAssertEqual(queryMap["code_challenge"], pkce.challenge)
+        XCTAssertEqual(queryMap["code_challenge_method"], "S256")
+        XCTAssertEqual(queryMap["state"], "state-99")
+        XCTAssertEqual(queryMap["login_hint"], "listener@example.com")
+
+        // Callback parsing: comma-separated & deduplicated picked_file_ids.
+        let pickedURL = try XCTUnwrap(URL(
+            string: "\(reversed):/oauth2redirect/picker?state=state-99&code=4%2Fauth-code&picked_file_ids=id1,id2,id1,%20id3%20&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file"
+        ))
+        XCTAssertEqual(
+            GoogleDriveService.parseMobileOAuthPickerCallbackURL(pickedURL, expectedState: "state-99"),
+            .picked(code: "4/auth-code", fileIDs: ["id1", "id2", "id3"])
+        )
+
+        // State mismatch rejected.
+        if case .error = GoogleDriveService.parseMobileOAuthPickerCallbackURL(pickedURL, expectedState: "other-state") {
+            // expected
+        } else {
+            XCTFail("Expected state mismatch to fail")
+        }
+
+        // Access denied maps to .cancelled.
+        let deniedURL = try XCTUnwrap(URL(
+            string: "\(reversed):/oauth2redirect/picker?state=state-99&error=access_denied"
+        ))
+        XCTAssertEqual(
+            GoogleDriveService.parseMobileOAuthPickerCallbackURL(deniedURL, expectedState: "state-99"),
+            .cancelled
+        )
+
+        // Other OAuth errors surface cleanly.
+        let errURL = try XCTUnwrap(URL(
+            string: "\(reversed):/oauth2redirect/picker?state=state-99&error=invalid_request&error_description=Missing%20scope"
+        ))
+        XCTAssertEqual(
+            GoogleDriveService.parseMobileOAuthPickerCallbackURL(errURL, expectedState: "state-99"),
+            .error("Missing scope")
+        )
+    }
+
+    @MainActor
+    func testMobileOAuthPickerTokenExchangeAndFileResolution() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-onepick-resolve-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        var capturedTokenRequestBody: String?
+        var capturedDriveAuthHeaders: [String] = []
+
+        MockDriveURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            if url.host == "oauth2.googleapis.com" && url.path == "/token" {
+                XCTAssertEqual(request.httpMethod, "POST")
+                if let body = request.httpBody {
+                    capturedTokenRequestBody = String(data: body, encoding: .utf8)
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 4096)
+                    var data = Data()
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buffer, maxLength: buffer.count)
+                        if read > 0 { data.append(buffer, count: read) } else { break }
+                    }
+                    capturedTokenRequestBody = String(data: data, encoding: .utf8)
+                }
+                let json = Data("{\"access_token\":\"fresh-picker-token\",\"token_type\":\"Bearer\"}".utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
+            }
+
+            if let auth = request.value(forHTTPHeaderField: "Authorization") {
+                capturedDriveAuthHeaders.append(auth)
+            }
+
+            if url.path.hasSuffix("/track-1") {
+                let json = Data("""
+                {"id":"track-1","name":"01 Dawn.flac","mimeType":"audio/flac","size":"18000000","parents":["folder-77"],"trashed":false}
+                """.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
+            } else if url.path.hasSuffix("/notes-1") {
+                let json = Data("""
+                {"id":"notes-1","name":"Cover.pdf","mimeType":"application/pdf","size":"12000","trashed":false}
+                """.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
+            } else {
+                let json = Data("""
+                {"id":"trashed-1","name":"Old.mp3","mimeType":"audio/mpeg","size":"4000000","trashed":true}
+                """.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
+            }
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let service = GoogleDriveService(
+            cacheDirectory: tempDir.appendingPathComponent("cache"),
+            documentsDirectory: tempDir,
+            session: mockSession,
+            accessTokenProvider: { "fallback-token" }
+        )
+
+        let token = try await service.exchangePickerAuthorizationCode(
+            code: "4/test-code",
+            clientID: "123-abc.apps.googleusercontent.com",
+            redirectURI: "com.googleusercontent.apps.123-abc:/oauth2redirect/picker",
+            codeVerifier: "verifier-xyz"
+        )
+        XCTAssertEqual(token, "fresh-picker-token")
+        let body = try XCTUnwrap(capturedTokenRequestBody)
+        XCTAssertTrue(body.contains("grant_type=authorization_code"))
+        XCTAssertTrue(body.contains("code_verifier=verifier-xyz"))
+        XCTAssertTrue(body.contains("client_id=123-abc.apps.googleusercontent.com"))
+
+        let resolved = try await service.resolvePickedFileIDs(
+            ["track-1", "notes-1", "trashed-1", "track-1"],
+            accessToken: token
+        )
+        XCTAssertEqual(resolved.audioItems.map(\.id), ["track-1"])
+        XCTAssertEqual(resolved.audioItems.first?.size, 18_000_000)
+        XCTAssertEqual(resolved.skippedNonAudioCount, 1)
+        XCTAssertEqual(resolved.firstParentID, "folder-77")
+        XCTAssertEqual(capturedDriveAuthHeaders, [
+            "Bearer fresh-picker-token",
+            "Bearer fresh-picker-token",
+            "Bearer fresh-picker-token"
+        ])
+    }
 }
 
 private final class MockDriveURLProtocol: URLProtocol {
