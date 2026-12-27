@@ -24,12 +24,25 @@ struct LibraryView: View {
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(AudioPlayerService.self) private var player
 
+    private struct DrivePickerPresentation: Identifiable {
+        let id = UUID()
+        let searchQuery: String?
+    }
+
     @State private var selectedFilter: LibraryFilter = .all
     @State private var searchText = ""
     @State private var isShowingFileImporter = false
-    @State private var isShowingDriveFolderPicker = false
+    @State private var drivePickerPresentation: DrivePickerPresentation?
     @State private var alertTitle = "Import Notice"
     @State private var alertMessage: String?
+
+    private var trimmedSearchQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearchingLibrary: Bool {
+        !trimmedSearchQuery.isEmpty
+    }
 
     private var allTracks: [Track] {
         LibraryTrackCatalog.combinedTracks(
@@ -42,11 +55,10 @@ struct LibraryView: View {
 
     private var filteredTracks: [Track] {
         tracks(for: selectedFilter).filter { track in
-            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !query.isEmpty else { return true }
-            return track.title.localizedCaseInsensitiveContains(query)
-                || track.artist.localizedCaseInsensitiveContains(query)
-                || track.album.localizedCaseInsensitiveContains(query)
+            guard isSearchingLibrary else { return true }
+            return track.title.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || track.artist.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || track.album.localizedCaseInsensitiveContains(trimmedSearchQuery)
         }
     }
 
@@ -70,7 +82,7 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if allTracks.isEmpty {
+                if allTracks.isEmpty && !isSearchingLibrary {
                     emptyStateView
                 } else {
                     trackListView
@@ -102,8 +114,8 @@ struct LibraryView: View {
                     alertMessage = error.localizedDescription
                 }
             }
-            .sheet(isPresented: $isShowingDriveFolderPicker) {
-                DriveFolderPickerSheet()
+            .sheet(item: $drivePickerPresentation) { presentation in
+                DriveFolderPickerSheet(initialSearchQuery: presentation.searchQuery)
             }
             .alert(alertTitle, isPresented: Binding(
                 get: { alertMessage != nil },
@@ -154,7 +166,7 @@ struct LibraryView: View {
             }
 
             Button {
-                isShowingDriveFolderPicker = true
+                openDrivePicker()
             } label: {
                 Label("Add from Google Drive", systemImage: "externaldrive.fill.badge.icloud")
             }
@@ -186,7 +198,7 @@ struct LibraryView: View {
                 .controlSize(.large)
 
                 Button {
-                    isShowingDriveFolderPicker = true
+                    openDrivePicker()
                 } label: {
                     Label("Add from Google Drive", systemImage: "externaldrive.fill.badge.icloud")
                         .font(.body.weight(.semibold))
@@ -223,10 +235,33 @@ struct LibraryView: View {
                     .listRowBackground(Color.clear)
             }
 
+            if isSearchingLibrary && !filteredTracks.isEmpty {
+                searchInGoogleDriveBanner
+                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 10, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+
             if filteredTracks.isEmpty {
                 Group {
-                    if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        ContentUnavailableView.search(text: searchText)
+                    if isSearchingLibrary {
+                        ContentUnavailableView {
+                            Label("No Results for \"\(trimmedSearchQuery)\"", systemImage: "magnifyingglass")
+                        } description: {
+                            Text("Check the spelling or search your Google Drive. \"\(trimmedSearchQuery)\" will be copied so you can paste it in Google Drive's search bar.")
+                        } actions: {
+                            Button {
+                                openDrivePicker(searchQuery: trimmedSearchQuery)
+                            } label: {
+                                Label("Search \"\(trimmedSearchQuery)\" in Google Drive", systemImage: "externaldrive.fill.badge.icloud")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.roundedRectangle(radius: 12))
+                            .controlSize(.large)
+                        }
                     } else {
                         ContentUnavailableView {
                             Label("No \(selectedFilter.rawValue)", systemImage: selectedFilter.systemImage)
@@ -415,6 +450,48 @@ struct LibraryView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var searchInGoogleDriveBanner: some View {
+        Button {
+            openDrivePicker(searchQuery: trimmedSearchQuery)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "externaldrive.fill.badge.icloud")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Search \"\(trimmedSearchQuery)\" in Google Drive")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("Copies keyword to paste in Google Drive's search bar")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Search \(trimmedSearchQuery) in Google Drive")
+        .accessibilityHint("Copies the search keyword to your clipboard and opens Google Drive Picker.")
+    }
+
+    private func openDrivePicker(searchQuery: String? = nil) {
+        drivePickerPresentation = DrivePickerPresentation(
+            searchQuery: DriveFolderPickerSheet.normalizedSearchQuery(searchQuery)
+        )
     }
 
     private func moveTrackToDeleted(_ track: Track) {

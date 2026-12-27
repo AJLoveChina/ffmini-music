@@ -136,10 +136,9 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .onAppear { refreshStorageStats() }
-            .confirmationDialog(
+            .alert(
                 "Clear Cache?",
-                isPresented: $showClearCacheConfirmation,
-                titleVisibility: .visible
+                isPresented: $showClearCacheConfirmation
             ) {
                 Button("Clear Cache", role: .destructive) {
                     driveService.clearAllCache()
@@ -149,10 +148,9 @@ struct SettingsView: View {
             } message: {
                 Text("This clears temporary playback cache and downloaded Google Drive tracks. Your local files and Google Drive files are not affected.")
             }
-            .confirmationDialog(
+            .alert(
                 "Disconnect Google Account?",
-                isPresented: $showDisconnectConfirmation,
-                titleVisibility: .visible
+                isPresented: $showDisconnectConfirmation
             ) {
                 Button("Disconnect", role: .destructive) {
                     Task { await googleAuth.disconnect() }

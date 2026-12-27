@@ -1311,6 +1311,23 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: offlineOld.path))
         XCTAssertFalse(library.tracks.contains(where: { $0.id == "gdrive-offline-old" }))
     }
+
+    @MainActor
+    func testDrivePickerSheetNormalizesInitialSearchQuery() {
+        XCTAssertNil(DriveFolderPickerSheet.normalizedSearchQuery(nil))
+        XCTAssertNil(DriveFolderPickerSheet.normalizedSearchQuery(""))
+        XCTAssertNil(DriveFolderPickerSheet.normalizedSearchQuery("   \n\t  "))
+        XCTAssertEqual(
+            DriveFolderPickerSheet.normalizedSearchQuery("  Jay Chou  "),
+            "Jay Chou"
+        )
+        XCTAssertNil(DriveFolderPickerSheet().initialSearchQuery)
+        XCTAssertNil(DriveFolderPickerSheet(initialSearchQuery: "   ").initialSearchQuery)
+        XCTAssertEqual(
+            DriveFolderPickerSheet(initialSearchQuery: "  Nocturne ").initialSearchQuery,
+            "Nocturne"
+        )
+    }
 }
 
 private final class MockDriveURLProtocol: URLProtocol {

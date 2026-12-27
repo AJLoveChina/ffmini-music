@@ -3,6 +3,8 @@ import SwiftUI
 import UIKit
 
 struct DriveFolderPickerSheet: View {
+    let initialSearchQuery: String?
+
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(GoogleDriveService.self) private var driveService
     @Environment(\.dismiss) private var dismiss
@@ -13,6 +15,19 @@ struct DriveFolderPickerSheet: View {
     @State private var isSaving = false
     @State private var isSigningIn = false
     @State private var isLoadingSelection = false
+    @State private var hasCopiedSearchQuery = false
+
+    init(initialSearchQuery: String? = nil) {
+        self.initialSearchQuery = Self.normalizedSearchQuery(initialSearchQuery)
+    }
+
+    static func normalizedSearchQuery(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
 
     private enum PickerPhase {
         case launching
@@ -36,6 +51,19 @@ struct DriveFolderPickerSheet: View {
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 28)
+                        }
+
+                        if let query = initialSearchQuery,
+                           hasCopiedSearchQuery,
+                           !isSaving && !isLoadingSelection {
+                            Label("Copied \"\(query)\"", systemImage: "doc.on.clipboard.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                .padding(.horizontal, 24)
                         }
 
                         if !isSaving && !isSigningIn && !isLoadingSelection {
@@ -66,7 +94,7 @@ struct DriveFolderPickerSheet: View {
                     }
                 }
             }
-            .navigationTitle("Add from Google Drive")
+            .navigationTitle(initialSearchQuery == nil ? "Add from Google Drive" : "Search Google Drive")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -106,6 +134,9 @@ struct DriveFolderPickerSheet: View {
         if isSaving {
             return "Adding selected songs to your Library…"
         }
+        if let query = initialSearchQuery {
+            return "Paste \"\(query)\" into Google Drive's search bar to find matching songs."
+        }
         return "Choose the songs you want to add from Google Drive."
     }
 
@@ -114,14 +145,20 @@ struct DriveFolderPickerSheet: View {
     private func launchMobileOAuthPicker() async {
         isLoadingSelection = false
         isSigningIn = false
+        if let query = initialSearchQuery {
+            UIPasteboard.general.string = query
+            hasCopiedSearchQuery = true
+        }
         do {
             guard googleAuth.isConfigured else {
                 phase = .failed("Google Drive is unavailable in this build.")
                 return
             }
 
-            // Brief pause so SwiftUI finishes presenting the sheet before attaching auth/picker UI.
-            try? await Task.sleep(for: .milliseconds(250))
+            // Brief pause so SwiftUI finishes presenting the sheet (and shows the copied-keyword hint
+            // when launched from search) before attaching auth/picker UI.
+            let preLaunchDelayMs = initialSearchQuery == nil ? 250 : 600
+            try? await Task.sleep(for: .milliseconds(preLaunchDelayMs))
             guard !Task.isCancelled else { return }
 
             if !googleAuth.isSignedIn {

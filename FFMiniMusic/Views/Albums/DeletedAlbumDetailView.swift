@@ -100,10 +100,9 @@ struct DeletedAlbumDetailView: View {
                 }
             }
         }
-        .confirmationDialog(
+        .alert(
             clearAllDialogTitle,
-            isPresented: $showClearAllConfirmation,
-            titleVisibility: .visible
+            isPresented: $showClearAllConfirmation
         ) {
             Button(clearAllConfirmActionTitle, role: .destructive) {
                 executeClearAll()
@@ -112,28 +111,26 @@ struct DeletedAlbumDetailView: View {
         } message: {
             Text(clearAllDialogMessage)
         }
-        .confirmationDialog(
+        .alert(
             singleDeleteDialogTitle,
             isPresented: Binding(
                 get: { trackPendingPermanentDelete != nil },
                 set: { if !$0 { trackPendingPermanentDelete = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            if let entry = trackPendingPermanentDelete {
-                Button(
-                    entry.isGoogleDrive ? "Clear from App" : "Delete Permanently",
-                    role: .destructive
-                ) {
-                    trackPendingPermanentDelete = nil
-                    executeSingleDelete(entry)
-                }
+            presenting: trackPendingPermanentDelete
+        ) { entry in
+            Button(
+                entry.isGoogleDrive ? "Clear from App" : "Delete Permanently",
+                role: .destructive
+            ) {
+                trackPendingPermanentDelete = nil
+                executeSingleDelete(entry)
             }
             Button("Cancel", role: .cancel) {
                 trackPendingPermanentDelete = nil
             }
-        } message: {
-            Text(singleDeleteDialogMessage)
+        } message: { entry in
+            Text(singleDeleteDialogMessage(for: entry))
         }
         .withMiniPlayer()
     }
@@ -366,8 +363,7 @@ struct DeletedAlbumDetailView: View {
         return "Permanently Delete \"\(entry.track.title)\"?"
     }
 
-    private var singleDeleteDialogMessage: String {
-        guard let entry = trackPendingPermanentDelete else { return "" }
+    private func singleDeleteDialogMessage(for entry: DeletedTrack) -> String {
         if entry.isGoogleDrive {
             return "This clears the track and any local cached or offline copy from FFMini Music. We do not remove this file from your Google Drive."
         }
