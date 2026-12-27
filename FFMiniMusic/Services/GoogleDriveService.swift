@@ -210,6 +210,7 @@ final class GoogleDriveService: DriveAudioResolving {
     private(set) var driveAlbums: [DriveAlbum] = []
     private(set) var refreshingAlbumIDs: Set<String> = []
     private(set) var maxCacheSizeMB: Int
+    private(set) var catalogRevision: Int = 0
 
     /// Optional byte-level override for unit tests so eviction can be tested with tiny files.
     var maxCacheBytesOverrideForTesting: Int64?
@@ -278,9 +279,17 @@ final class GoogleDriveService: DriveAudioResolving {
 
     func refreshStorageIndexes() {
         let offlineMap = indexedFilenamesByID(in: offlineDirectory)
+        let newOfflineIDs = Set(offlineMap.keys)
+        let newCachedIDs = Set(indexedFilenamesByID(in: cacheDirectory).keys)
+        let didChange = offlineFilenamesByID != offlineMap
+            || offlineFileIDs != newOfflineIDs
+            || cachedFileIDs != newCachedIDs
         offlineFilenamesByID = offlineMap
-        offlineFileIDs = Set(offlineMap.keys)
-        cachedFileIDs = Set(indexedFilenamesByID(in: cacheDirectory).keys)
+        offlineFileIDs = newOfflineIDs
+        cachedFileIDs = newCachedIDs
+        if didChange {
+            catalogRevision &+= 1
+        }
     }
 
     private func indexedFilenamesByID(in directory: URL) -> [String: String] {
@@ -304,11 +313,16 @@ final class GoogleDriveService: DriveAudioResolving {
         cachedFileIDs.contains(fileId)
     }
 
+    func isAvailableOffline(fileId: String) -> Bool {
+        offlineFileIDs.contains(fileId) || cachedFileIDs.contains(fileId)
+    }
+
     // MARK: - Drive Albums Persistence & Management
 
     func loadDriveAlbums() {
         guard fileManager.fileExists(atPath: driveAlbumsIndexURL.path) else {
             driveAlbums = []
+            catalogRevision &+= 1
             return
         }
         do {
@@ -316,12 +330,15 @@ final class GoogleDriveService: DriveAudioResolving {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             driveAlbums = try decoder.decode([DriveAlbum].self, from: data)
+            catalogRevision &+= 1
         } catch {
             driveAlbums = []
+            catalogRevision &+= 1
         }
     }
 
     private func saveDriveAlbums() {
+        catalogRevision &+= 1
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -375,7 +392,14 @@ final class GoogleDriveService: DriveAudioResolving {
         return try? await fetchFolderName(folderID: folderID)
     }
 
-    /// Saves or merges audio files selected via Google Picker into a Drive album.
+    struct PickedFilesAdditionResult: Sendable {
+        let album: DriveAlbum
+        let addedTrackIDs: [String]
+        let skippedDuplicateCount: Int
+    }
+
+    /// Saves or merges audio files selected via Google Picker into a Drive album,
+    /// placing newly added tracks at the top with a current `dateAdded` timestamp.
     /// Enriches missing metadata (exact file size, modified date, extension) using the newly granted `drive.file` access.
     @discardableResult
     func addPickedFiles(
@@ -383,6 +407,18 @@ final class GoogleDriveService: DriveAudioResolving {
         albumName: String,
         existingAlbumID: String? = nil
     ) async -> DriveAlbum {
+        await addPickedFilesWithSummary(
+            items,
+            albumName: albumName,
+            existingAlbumID: existingAlbumID
+        ).album
+    }
+
+    func addPickedFilesWithSummary(
+        _ items: [DriveItem],
+        albumName: String,
+        existingAlbumID: String? = nil
+    ) async -> PickedFilesAdditionResult {
         let audioItems = items.filter(\.isAudio)
         var enriched: [DriveItem] = []
         enriched.reserveCapacity(audioItems.count)
@@ -409,25 +445,66 @@ final class GoogleDriveService: DriveAudioResolving {
            let idx = driveAlbums.firstIndex(where: { $0.id == existingAlbumID }) {
             var updated = driveAlbums[idx]
             var seen = Set(updated.items.map(\.id))
-            for item in enriched where seen.insert(item.id).inserted {
-                updated.items.append(item)
+            var newlyAdded: [DriveItem] = []
+            var skippedDuplicateCount = 0
+
+            for item in enriched {
+                let trackID = "gdrive-\(item.id)"
+                if let library = libraryService, library.isTrackDeleted(id: trackID) {
+                    library.restoreDeletedTrack(id: trackID)
+                    updated.items.removeAll { $0.id == item.id }
+                    seen.remove(item.id)
+                }
+                if seen.insert(item.id).inserted {
+                    newlyAdded.append(item)
+                } else {
+                    skippedDuplicateCount += 1
+                }
             }
+
+            let stampedNew: [DriveItem] = newlyAdded.enumerated().map { offset, item in
+                var copy = item
+                copy.dateAdded = now.addingTimeInterval(Double(newlyAdded.count - offset) * 0.001)
+                return copy
+            }
+            updated.items.insert(contentsOf: stampedNew, at: 0)
             updated.lastRefreshed = now
             saveDriveAlbum(updated)
-            return updated
+            return PickedFilesAdditionResult(
+                album: updated,
+                addedTrackIDs: stampedNew.map { "gdrive-\($0.id)" },
+                skippedDuplicateCount: skippedDuplicateCount
+            )
         }
 
         var seen = Set<String>()
-        let uniqueItems = enriched.filter { seen.insert($0.id).inserted }
+        var uniqueItems: [DriveItem] = []
+        var skippedDuplicateCount = 0
+        for item in enriched {
+            if seen.insert(item.id).inserted {
+                uniqueItems.append(item)
+            } else {
+                skippedDuplicateCount += 1
+            }
+        }
+        let stampedUnique: [DriveItem] = uniqueItems.enumerated().map { offset, item in
+            var copy = item
+            copy.dateAdded = now.addingTimeInterval(Double(uniqueItems.count - offset) * 0.001)
+            return copy
+        }
         let album = DriveAlbum(
             id: "picker-\(UUID().uuidString)",
             name: resolvedName,
-            items: uniqueItems,
+            items: stampedUnique,
             dateAdded: now,
             lastRefreshed: now
         )
         saveDriveAlbum(album)
-        return album
+        return PickedFilesAdditionResult(
+            album: album,
+            addedTrackIDs: stampedUnique.map { "gdrive-\($0.id)" },
+            skippedDuplicateCount: skippedDuplicateCount
+        )
     }
 
     @discardableResult
@@ -473,7 +550,8 @@ final class GoogleDriveService: DriveAudioResolving {
                 if raw.trashed == true {
                     continue
                 }
-                if let updatedItem = raw.toDriveItem() {
+                if var updatedItem = raw.toDriveItem() {
+                    updatedItem.dateAdded = item.dateAdded
                     refreshedItems.append(updatedItem)
                 } else {
                     refreshedItems.append(item)
@@ -983,7 +1061,15 @@ final class GoogleDriveService: DriveAudioResolving {
         let metadata = await AudioMetadataExtractor.extract(from: offlineURL)
         let artworkPath = saveArtworkIfPresent(metadata.artworkData, trackID: "gdrive-\(item.id)")
 
-        var track = item.toTrack(albumName: albumName, offlineRelativePath: "DriveOffline/\(filename)")
+        let preservedDateAdded = item.dateAdded
+            ?? driveItem(forFileID: item.id)?.item.dateAdded
+            ?? item.modifiedTime
+            ?? Date()
+        var track = item.toTrack(
+            albumName: albumName,
+            offlineRelativePath: "DriveOffline/\(filename)",
+            dateAdded: preservedDateAdded
+        )
         track.title = metadata.title ?? item.displayTitle
         track.artist = metadata.artist ?? ""
         track.album = metadata.album ?? albumName

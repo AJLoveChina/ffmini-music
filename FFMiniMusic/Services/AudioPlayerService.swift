@@ -72,9 +72,14 @@ final class AudioPlayerService {
     var isTimeObserverActive: Bool { timeObserverToken != nil }
     private(set) var currentTimeObserverInterval: TimeInterval?
 
+    static let persistedPlaybackStateDefaultsKey = "ffmini.playback.lastState"
+    static let periodicPersistMinInterval: TimeInterval = 15.0
+    static let periodicPersistMinDelta: TimeInterval = 5.0
+
     private let player = AVPlayer()
     private let nowPlaying = NowPlayingManager()
     private let audioSessionQueue = DispatchQueue(label: "com.ffmini.music.audiosession", qos: .userInitiated)
+    private let userDefaults: UserDefaults
     private weak var driveResolver: DriveAudioResolving?
     private var onTrackMetadataEnriched: ((Track) -> Void)?
 
@@ -84,12 +89,17 @@ final class AudioPlayerService {
     private var routeChangeObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var willTerminateObserver: NSObjectProtocol?
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
     private var seekGeneration: UInt64 = 0
     private var isSeekInFlight = false
     private var postSeekTarget: TimeInterval?
     private var postSeekHoldDeadline: CFAbsoluteTime = 0
+    private var pendingRestorePosition: TimeInterval = 0
+    private var lastPersistedState: PersistedPlaybackState?
+    private var lastPersistedTimestamp: CFAbsoluteTime = 0
     private var wasPlayingBeforeInterruption = false
     private var isAppInForeground: Bool
     private var isAudioSessionConfigured = false
@@ -97,9 +107,11 @@ final class AudioPlayerService {
 
     init(
         driveResolver: DriveAudioResolving? = nil,
+        userDefaults: UserDefaults = .standard,
         onTrackMetadataEnriched: ((Track) -> Void)? = nil
     ) {
         self.driveResolver = driveResolver
+        self.userDefaults = userDefaults
         self.onTrackMetadataEnriched = onTrackMetadataEnriched
         self.isAppInForeground = UIApplication.shared.applicationState != .background
 
@@ -116,6 +128,46 @@ final class AudioPlayerService {
 
     func setMetadataEnrichmentHandler(_ handler: @escaping (Track) -> Void) {
         self.onTrackMetadataEnriched = handler
+    }
+
+    /// Restores the last played track and position without loading audio, activating `AVAudioSession`,
+    /// or making network requests until the user explicitly presses Play.
+    @discardableResult
+    func restoreLastPlaybackState(from availableTracks: [Track]) -> Bool {
+        guard !availableTracks.isEmpty,
+              let data = userDefaults.data(forKey: Self.persistedPlaybackStateDefaultsKey),
+              let saved = try? JSONDecoder().decode(PersistedPlaybackState.self, from: data),
+              let restoredTrack = availableTracks.first(where: { $0.id == saved.trackID }) else {
+            return false
+        }
+
+        queue.repeatMode = saved.repeatMode
+        queue.isShuffleEnabled = saved.isShuffleEnabled
+        queue.setQueue(availableTracks, startingAt: saved.trackID)
+
+        let savedDuration = (saved.duration.isFinite && saved.duration > 0) ? saved.duration : 0
+        let resolvedDuration = max(restoredTrack.duration, savedDuration)
+        let clampedPosition: TimeInterval
+        if saved.position.isFinite && saved.position > 0 {
+            clampedPosition = resolvedDuration > 0
+                ? min(saved.position, max(0, resolvedDuration - 1.0))
+                : saved.position
+        } else {
+            clampedPosition = 0
+        }
+
+        pendingRestorePosition = clampedPosition
+        status = .paused
+        timeline.currentTime = clampedPosition
+        timeline.duration = resolvedDuration
+        lastPersistedState = PersistedPlaybackState(
+            trackID: saved.trackID,
+            position: clampedPosition,
+            duration: resolvedDuration,
+            isShuffleEnabled: saved.isShuffleEnabled,
+            repeatMode: saved.repeatMode
+        )
+        return true
     }
 
     // MARK: - Playback API
@@ -153,7 +205,9 @@ final class AudioPlayerService {
             resume()
         case .idle, .failed:
             if currentTrack != nil {
-                startCurrentTrack()
+                let resumePosition = pendingRestorePosition
+                pendingRestorePosition = 0
+                startCurrentTrack(initialSeekTime: resumePosition)
             }
         case .loading:
             break
@@ -168,6 +222,7 @@ final class AudioPlayerService {
         refreshTimelineSnapshot()
         updateTimeObserverState()
         syncNowPlaying()
+        persistPlaybackState(force: true)
         if !isAppInForeground {
             deactivateAudioSessionIfIdle()
         }
@@ -175,6 +230,12 @@ final class AudioPlayerService {
 
     func resume() {
         guard currentTrack != nil else { return }
+        if player.currentItem == nil {
+            let resumePosition = pendingRestorePosition
+            pendingRestorePosition = 0
+            startCurrentTrack(initialSeekTime: resumePosition)
+            return
+        }
         activateAudioSession()
         player.play()
         status = .playing
@@ -203,6 +264,12 @@ final class AudioPlayerService {
 
     func seek(to time: TimeInterval) {
         let clamped = max(0, min(time, max(timeline.duration, 0)))
+        if player.currentItem == nil {
+            pendingRestorePosition = clamped
+            timeline.currentTime = clamped
+            persistPlaybackState(force: true)
+            return
+        }
         seekGeneration &+= 1
         let generation = seekGeneration
         isSeekInFlight = true
@@ -226,6 +293,7 @@ final class AudioPlayerService {
                     self.refreshTimelineSnapshot()
                 }
                 self.syncNowPlaying()
+                self.persistPlaybackState(force: true)
             }
         }
     }
@@ -257,10 +325,12 @@ final class AudioPlayerService {
 
     func toggleShuffle() {
         queue.toggleShuffle()
+        persistPlaybackState(force: true)
     }
 
     func cycleRepeatMode() {
         queue.repeatMode = queue.repeatMode.next()
+        persistPlaybackState(force: true)
     }
 
     func removeTrackFromQueue(id: String) {
@@ -273,6 +343,7 @@ final class AudioPlayerService {
         let result = queue.removeTracks(ids: ids)
         guard result.wasCurrentRemoved else { return }
 
+        pendingRestorePosition = 0
         if let nextTrack = result.nextTrack {
             if wasPlayingOrLoading {
                 startCurrentTrack()
@@ -286,6 +357,7 @@ final class AudioPlayerService {
                 status = .idle
                 timeline.reset(duration: nextTrack.duration)
                 syncNowPlaying()
+                persistPlaybackState(force: true)
                 deactivateAudioSessionIfIdle()
             }
         } else {
@@ -298,6 +370,7 @@ final class AudioPlayerService {
             status = .idle
             timeline.reset(duration: 0)
             syncNowPlaying()
+            persistPlaybackState(force: true)
             deactivateAudioSessionIfIdle()
         }
     }
@@ -310,6 +383,8 @@ final class AudioPlayerService {
             refreshTimelineSnapshot()
             updateTimeObserverState()
         } else {
+            refreshTimelineSnapshot()
+            persistPlaybackState(force: true)
             removeTimeObserver()
             if !isPlaying {
                 deactivateAudioSessionIfIdle()
@@ -319,11 +394,13 @@ final class AudioPlayerService {
 
     // MARK: - Track Loading
 
-    private func startCurrentTrack() {
+    private func startCurrentTrack(initialSeekTime: TimeInterval = 0) {
         loadTask?.cancel()
         loadGeneration &+= 1
         resetSeekTracking()
+        pendingRestorePosition = 0
         let generation = loadGeneration
+        let targetSeek = (initialSeekTime.isFinite && initialSeekTime > 0) ? initialSeekTime : 0
         player.pause()
         removeTimeObserver()
 
@@ -331,11 +408,16 @@ final class AudioPlayerService {
             status = .idle
             timeline.reset(duration: 0)
             syncNowPlaying()
+            persistPlaybackState(force: true)
             deactivateAudioSessionIfIdle()
             return
         }
 
-        timeline.reset(duration: track.duration)
+        let preservedDuration = max(track.duration, targetSeek > 0 ? timeline.duration : 0)
+        timeline.reset(duration: preservedDuration)
+        if targetSeek > 0 {
+            timeline.currentTime = targetSeek
+        }
         status = .loading(progress: nil)
         syncNowPlaying()
 
@@ -350,21 +432,41 @@ final class AudioPlayerService {
                 let item = AVPlayerItem(url: playableURL)
                 self.observeItemEnd(item)
                 self.player.replaceCurrentItem(with: item)
+                if targetSeek > 0 {
+                    await self.seekPlayerBeforePlay(to: targetSeek)
+                    try Task.checkCancellation()
+                    guard self.loadGeneration == generation, self.currentTrack?.id == track.id else { return }
+                    self.timeline.currentTime = targetSeek
+                }
                 self.player.play()
                 self.status = .playing
                 self.updateTimeObserverState()
                 self.syncNowPlaying()
+                self.persistPlaybackState(force: true)
 
                 await self.enrichMetadataIfNeeded(track: track, fileURL: playableURL)
                 guard !Task.isCancelled, self.loadGeneration == generation else { return }
                 self.syncNowPlaying()
+                self.persistPlaybackState(force: true)
             } catch is CancellationError {
                 // Superseded by a newer track selection.
             } catch {
                 guard !Task.isCancelled, self.loadGeneration == generation else { return }
+                if targetSeek > 0 {
+                    self.pendingRestorePosition = targetSeek
+                }
                 self.status = .failed(error.localizedDescription)
                 self.updateTimeObserverState()
                 self.syncNowPlaying()
+            }
+        }
+    }
+
+    private func seekPlayerBeforePlay(to seconds: TimeInterval) async {
+        let cmTime = CMTime(seconds: seconds, preferredTimescale: 600)
+        await withCheckedContinuation { continuation in
+            player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                continuation.resume()
             }
         }
     }
@@ -558,6 +660,9 @@ final class AudioPlayerService {
                 postSeekHoldDeadline = 0
             }
             timeline.update(currentTime: seconds, duration: dur)
+            if isPlaying {
+                persistPlaybackState(force: false)
+            }
         } else {
             timeline.update(currentTime: nil, duration: dur)
         }
@@ -572,6 +677,7 @@ final class AudioPlayerService {
     }
 
     private func refreshTimelineSnapshot() {
+        guard player.currentItem != nil else { return }
         let seconds = CMTimeGetSeconds(player.currentTime())
         let dur = player.currentItem.map { CMTimeGetSeconds($0.duration) }
         applyObservedTimeline(seconds: seconds, duration: dur)
@@ -596,6 +702,7 @@ final class AudioPlayerService {
                     self.player.seek(to: .zero)
                     self.updateTimeObserverState()
                     self.syncNowPlaying()
+                    self.persistPlaybackState(force: true)
                     if !self.isAppInForeground {
                         self.deactivateAudioSessionIfIdle()
                     }
@@ -624,6 +731,91 @@ final class AudioPlayerService {
                 self?.setAppInForeground(true)
             }
         }
+
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshTimelineSnapshot()
+                self.persistPlaybackState(force: true)
+            }
+        }
+
+        willTerminateObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshTimelineSnapshot()
+                self.persistPlaybackState(force: true)
+            }
+        }
+    }
+
+    /// Saves a tiny (~100-byte) playback snapshot to `UserDefaults`.
+    /// When `force == false`, writes are throttled to at most once every 15s (and >= 5s delta)
+    /// during active foreground playback so battery and I/O overhead remain negligible.
+    func persistPlaybackState(force: Bool) {
+        guard let track = currentTrack else {
+            if lastPersistedState != nil {
+                userDefaults.removeObject(forKey: Self.persistedPlaybackStateDefaultsKey)
+                lastPersistedState = nil
+            }
+            return
+        }
+
+        let position = currentPlaybackPositionForPersistence()
+        let duration = max(track.duration, timeline.duration.isFinite && timeline.duration > 0 ? timeline.duration : 0)
+        let candidate = PersistedPlaybackState(
+            trackID: track.id,
+            position: position,
+            duration: duration,
+            isShuffleEnabled: queue.isShuffleEnabled,
+            repeatMode: queue.repeatMode
+        )
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if let previous = lastPersistedState {
+            let sameMetadata = previous.trackID == candidate.trackID
+                && previous.isShuffleEnabled == candidate.isShuffleEnabled
+                && previous.repeatMode == candidate.repeatMode
+                && abs(previous.duration - candidate.duration) < 0.5
+            let positionDelta = abs(previous.position - candidate.position)
+
+            if force {
+                if sameMetadata && positionDelta < 0.5 {
+                    return
+                }
+            } else {
+                let elapsedSinceLastSave = now - lastPersistedTimestamp
+                if sameMetadata && (elapsedSinceLastSave < Self.periodicPersistMinInterval || positionDelta < Self.periodicPersistMinDelta) {
+                    return
+                }
+            }
+        }
+
+        if let encoded = try? JSONEncoder().encode(candidate) {
+            userDefaults.set(encoded, forKey: Self.persistedPlaybackStateDefaultsKey)
+            lastPersistedState = candidate
+            lastPersistedTimestamp = now
+        }
+    }
+
+    private func currentPlaybackPositionForPersistence() -> TimeInterval {
+        let isHoldingSeek = isSeekInFlight || (postSeekTarget != nil && CFAbsoluteTimeGetCurrent() < postSeekHoldDeadline)
+        let rawPosition: TimeInterval
+        if isHoldingSeek || player.currentItem == nil {
+            rawPosition = timeline.currentTime
+        } else {
+            let elapsed = CMTimeGetSeconds(player.currentTime())
+            rawPosition = (elapsed.isFinite && elapsed >= 0) ? elapsed : timeline.currentTime
+        }
+        return (rawPosition.isFinite && rawPosition > 0) ? rawPosition : 0
     }
 
     private func configureSystemNotifications() {

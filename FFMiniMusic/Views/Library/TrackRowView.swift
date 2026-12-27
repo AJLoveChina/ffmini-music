@@ -111,9 +111,9 @@ struct TrackSourceIndicatorView: View {
         switch source {
         case .googleDrive:
             if isOfflineDownloaded {
-                return "icloud.and.arrow.down.fill"
+                return "checkmark.icloud.fill"
             } else if isCached {
-                return "icloud.fill"
+                return "checkmark.icloud"
             } else {
                 return "icloud"
             }
@@ -149,7 +149,7 @@ struct TrackSourceIndicatorView: View {
     }
 }
 
-struct TrackRowView: View {
+struct TrackRowView: View, Equatable {
     let track: Track
     let isCurrentTrack: Bool
     let isPlaying: Bool
@@ -157,17 +157,26 @@ struct TrackRowView: View {
     var showAlbumInSubtitle: Bool = true
     var isCached: Bool = false
     var downloadProgress: Double? = nil
-    var onDownloadOffline: (() -> Void)? = nil
-    var onRemoveOffline: (() -> Void)? = nil
-    var deleteLabel: String = "Delete"
-    var onDelete: (() -> Void)? = nil
-
-    private var hasMoreMenu: Bool {
-        onDownloadOffline != nil || onRemoveOffline != nil || onDelete != nil
-    }
+    var isSelectionMode: Bool = false
+    var isSelectable: Bool = true
+    var isSelected: Bool = false
+    var isNewlyAddedHighlighted: Bool = false
 
     var body: some View {
         HStack(spacing: 12) {
+            if isSelectionMode {
+                Group {
+                    if isSelectable {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    } else {
+                        Color.clear
+                    }
+                }
+                .frame(width: 24, height: 24)
+            }
+
             ZStack {
                 if isCurrentTrack {
                     if isLoading {
@@ -221,40 +230,6 @@ struct TrackRowView: View {
                     ProgressView(value: min(1.0, max(0.0, progress)))
                         .progressViewStyle(.circular)
                         .frame(width: 24, height: 24)
-                } else if hasMoreMenu {
-                    Menu {
-                        if let onDownloadOffline {
-                            Button {
-                                onDownloadOffline()
-                            } label: {
-                                Label("Download for Offline", systemImage: "arrow.down")
-                            }
-                        }
-                        if let onRemoveOffline {
-                            Button {
-                                onRemoveOffline()
-                            } label: {
-                                Label("Remove Offline Copy", systemImage: "icloud.and.arrow.down")
-                            }
-                        }
-                        if let onDelete {
-                            if onDownloadOffline != nil || onRemoveOffline != nil {
-                                Divider()
-                            }
-                            Button(role: .destructive) {
-                                onDelete()
-                            } label: {
-                                Label(deleteLabel, systemImage: "trash")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -262,8 +237,30 @@ struct TrackRowView: View {
         .padding(.horizontal, 10)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(isCurrentTrack ? Color.accentColor.opacity(0.09) : Color.clear)
+                .fill(rowBackgroundColor)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isNewlyAddedHighlighted ? Color.accentColor.opacity(0.35) : Color.clear,
+                    lineWidth: 1
+                )
+        )
+        .animation(.easeInOut(duration: 0.32), value: isNewlyAddedHighlighted)
+        .opacity(isSelectionMode && !isSelectable ? 0.45 : 1.0)
         .contentShape(Rectangle())
+    }
+
+    private var rowBackgroundColor: Color {
+        if isSelectionMode && isSelected {
+            return Color.accentColor.opacity(0.10)
+        }
+        if isNewlyAddedHighlighted {
+            return Color.accentColor.opacity(0.16)
+        }
+        if !isSelectionMode && isCurrentTrack {
+            return Color.accentColor.opacity(0.09)
+        }
+        return Color.clear
     }
 }

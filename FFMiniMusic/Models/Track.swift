@@ -15,9 +15,9 @@ enum TrackSource: String, Codable, CaseIterable, Hashable, Sendable {
 
     var systemImage: String {
         switch self {
-        case .localFile: return "folder.fill"
+        case .localFile: return "iphone"
         case .appleMusic: return "music.note"
-        case .googleDrive: return "externaldrive.fill.badge.icloud"
+        case .googleDrive: return "icloud"
         }
     }
 }
@@ -80,8 +80,12 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
         self.dateAdded = dateAdded
     }
 
-    static var documentsDirectory: URL {
+    private static let cachedDocumentsDirectory: URL = {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }()
+
+    static var documentsDirectory: URL {
+        cachedDocumentsDirectory
     }
 
     var resolvedLocalURL: URL? {

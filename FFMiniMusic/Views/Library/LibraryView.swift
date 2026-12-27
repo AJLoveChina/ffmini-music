@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum LibraryFilter: String, CaseIterable, Identifiable {
     case all = "All Music"
@@ -11,11 +12,31 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .all: return "music.note.list"
-        case .local: return "folder.fill"
+        case .local: return "iphone"
         case .googleDrive: return "icloud"
-        case .driveOffline: return "icloud.and.arrow.down"
+        case .driveOffline: return "checkmark.icloud.fill"
         }
     }
+}
+
+private struct LibraryCatalogSnapshot {
+    let allTracksCount: Int
+    let filteredTracks: [Track]
+    let filterCounts: [LibraryFilter: Int]
+    let filteredCachedDriveCount: Int
+    let totalFilteredDuration: TimeInterval
+    let hasAnyDriveTracks: Bool
+    let downloadableDriveTracks: [Track]
+
+    static let empty = LibraryCatalogSnapshot(
+        allTracksCount: 0,
+        filteredTracks: [],
+        filterCounts: [.all: 0, .local: 0, .googleDrive: 0, .driveOffline: 0],
+        filteredCachedDriveCount: 0,
+        totalFilteredDuration: 0,
+        hasAnyDriveTracks: false,
+        downloadableDriveTracks: []
+    )
 }
 
 struct LibraryView: View {
@@ -29,10 +50,30 @@ struct LibraryView: View {
         let searchQuery: String?
     }
 
+    private struct CatalogRebuildTrigger: Equatable {
+        let libraryRevision: Int
+        let driveRevision: Int
+        let filter: LibraryFilter
+        let searchQuery: String
+    }
+
     @State private var selectedFilter: LibraryFilter = .all
     @State private var searchText = ""
+    @State private var catalogSnapshot = LibraryCatalogSnapshot.empty
     @State private var isShowingFileImporter = false
     @State private var drivePickerPresentation: DrivePickerPresentation?
+    @State private var isSelectingForDownload = false
+    @State private var selectedDownloadTrackIDs: Set<String> = []
+    @State private var isBatchDownloading = false
+    @State private var batchDownloadCompleted = 0
+    @State private var batchDownloadTotal = 0
+    @State private var batchDownloadTask: Task<Void, Never>?
+    @State private var toastMessage: String?
+    @State private var toastDismissTask: Task<Void, Never>?
+    @State private var newlyAddedTrackIDs: Set<String> = []
+    @State private var isNewlyAddedHighlightLit = false
+    @State private var newlyAddedHighlightTask: Task<Void, Never>?
+    @State private var pendingScrollToTrackID: String?
     @State private var alertTitle = "Import Notice"
     @State private var alertMessage: String?
 
@@ -44,45 +85,36 @@ struct LibraryView: View {
         !trimmedSearchQuery.isEmpty
     }
 
-    private var allTracks: [Track] {
-        LibraryTrackCatalog.combinedTracks(
-            localTracks: library.tracks,
-            driveAlbums: driveService.driveAlbums,
-            deletedTrackIDs: library.deletedTrackIDs,
-            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
+    private var catalogTrigger: CatalogRebuildTrigger {
+        CatalogRebuildTrigger(
+            libraryRevision: library.catalogRevision,
+            driveRevision: driveService.catalogRevision,
+            filter: selectedFilter,
+            searchQuery: trimmedSearchQuery
         )
     }
 
     private var filteredTracks: [Track] {
-        tracks(for: selectedFilter).filter { track in
-            guard isSearchingLibrary else { return true }
-            return track.title.localizedCaseInsensitiveContains(trimmedSearchQuery)
-                || track.artist.localizedCaseInsensitiveContains(trimmedSearchQuery)
-                || track.album.localizedCaseInsensitiveContains(trimmedSearchQuery)
-        }
+        catalogSnapshot.filteredTracks
     }
 
-    private var totalFilteredDuration: TimeInterval {
-        filteredTracks.reduce(0) { $0 + max(0, $1.duration) }
+    private var downloadableDriveTracks: [Track] {
+        catalogSnapshot.downloadableDriveTracks
     }
 
-    private func tracks(for filter: LibraryFilter) -> [Track] {
-        switch filter {
-        case .all:
-            return allTracks
-        case .local:
-            return allTracks.filter { $0.source == .localFile }
-        case .googleDrive:
-            return allTracks.filter { $0.source == .googleDrive }
-        case .driveOffline:
-            return allTracks.filter { $0.source == .googleDrive && $0.hasLocalFileOnDisk }
-        }
+    private var selectedDownloadableTracks: [Track] {
+        downloadableDriveTracks.filter { selectedDownloadTrackIDs.contains($0.id) }
+    }
+
+    private var allDownloadableSelected: Bool {
+        !downloadableDriveTracks.isEmpty
+            && downloadableDriveTracks.allSatisfy { selectedDownloadTrackIDs.contains($0.id) }
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                if allTracks.isEmpty && !isSearchingLibrary {
+                if catalogSnapshot.allTracksCount == 0 && !isSearchingLibrary {
                     emptyStateView
                 } else {
                     trackListView
@@ -91,13 +123,48 @@ struct LibraryView: View {
             .navigationTitle("Library")
             .searchable(text: $searchText, prompt: "Search songs, artists")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    filterDropdownMenu
-                }
+                if isSelectingForDownload {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Cancel") {
+                            exitDownloadSelectionMode()
+                        }
+                    }
 
-                ToolbarItem(placement: .topBarTrailing) {
-                    importMenu
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button(allDownloadableSelected ? "Deselect All" : "Select All") {
+                            toggleSelectAllForDownload()
+                        }
+                        .disabled(downloadableDriveTracks.isEmpty)
+
+                        Button {
+                            startDownloadSelected()
+                        } label: {
+                            Text(selectedDownloadableTracks.isEmpty ? "Download" : "Download (\(selectedDownloadableTracks.count))")
+                                .fontWeight(.semibold)
+                        }
+                        .disabled(selectedDownloadableTracks.isEmpty)
+                    }
+                } else {
+                    ToolbarItemGroup(placement: .topBarLeading) {
+                        filterDropdownMenu
+                        if catalogSnapshot.allTracksCount > 0 {
+                            shuffleToggleButton
+                        }
+                    }
+
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        if catalogSnapshot.hasAnyDriveTracks {
+                            downloadToolbarMenu
+                        }
+                        importMenu
+                    }
                 }
+            }
+            .onAppear {
+                rebuildCatalogSnapshot()
+            }
+            .onChange(of: catalogTrigger) { _, _ in
+                rebuildCatalogSnapshot()
             }
             .fileImporter(
                 isPresented: $isShowingFileImporter,
@@ -107,7 +174,12 @@ struct LibraryView: View {
                 switch result {
                 case .success(let urls):
                     Task {
-                        _ = await library.importFiles(from: urls)
+                        let summary = await library.importFiles(from: urls)
+                        rebuildCatalogSnapshot()
+                        handleNewlyAddedTracks(
+                            ids: summary.importedTrackIDs,
+                            toastText: summary.message
+                        )
                     }
                 case .failure(let error):
                     alertTitle = "Import Notice"
@@ -115,7 +187,14 @@ struct LibraryView: View {
                 }
             }
             .sheet(item: $drivePickerPresentation) { presentation in
-                DriveFolderPickerSheet(initialSearchQuery: presentation.searchQuery)
+                DriveFolderPickerSheet(initialSearchQuery: presentation.searchQuery) { addedIDs, skippedDuplicates in
+                    rebuildCatalogSnapshot()
+                    let message = Self.driveAdditionToastMessage(
+                        addedCount: addedIDs.count,
+                        skippedDuplicateCount: skippedDuplicates
+                    )
+                    handleNewlyAddedTracks(ids: addedIDs, toastText: message)
+                }
             }
             .alert(alertTitle, isPresented: Binding(
                 get: { alertMessage != nil },
@@ -125,14 +204,117 @@ struct LibraryView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .overlay(alignment: .top) {
+                if let toastMessage {
+                    successToastBanner(message: toastMessage)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.snappy(duration: 0.28), value: toastMessage)
             .withMiniPlayer()
         }
+    }
+
+    private func rebuildCatalogSnapshot() {
+        let all = LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: driveService.driveAlbums,
+            deletedTrackIDs: library.deletedTrackIDs,
+            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
+        )
+
+        var localCount = 0
+        var driveCount = 0
+        var driveOfflineCount = 0
+        var filteredCachedDriveCount = 0
+        var filtered: [Track] = []
+        filtered.reserveCapacity(all.count)
+        var downloadable: [Track] = []
+        var totalDuration: TimeInterval = 0
+
+        let query = trimmedSearchQuery
+        let hasQuery = !query.isEmpty
+        let cachedIDs = driveService.cachedFileIDs
+        let offlineIDs = driveService.offlineFileIDs
+
+        for track in all {
+            let isLocal = track.source == .localFile
+            let isDrive = track.source == .googleDrive
+            let isDriveOffline: Bool
+            let isManuallyDownloaded: Bool
+
+            if isDrive {
+                driveCount += 1
+                let fileId = track.driveFileId
+                isManuallyDownloaded = track.localRelativePath != nil
+                    || (fileId.map { offlineIDs.contains($0) } ?? false)
+                isDriveOffline = isManuallyDownloaded
+                    || (fileId.map { cachedIDs.contains($0) } ?? false)
+                if isDriveOffline {
+                    driveOfflineCount += 1
+                }
+            } else {
+                if isLocal {
+                    localCount += 1
+                }
+                isManuallyDownloaded = false
+                isDriveOffline = false
+            }
+
+            let matchesFilter: Bool
+            switch selectedFilter {
+            case .all:
+                matchesFilter = true
+            case .local:
+                matchesFilter = isLocal
+            case .googleDrive:
+                matchesFilter = isDrive
+            case .driveOffline:
+                matchesFilter = isDriveOffline
+            }
+            guard matchesFilter else { continue }
+
+            if hasQuery {
+                let matchesQuery = track.title.localizedCaseInsensitiveContains(query)
+                    || track.artist.localizedCaseInsensitiveContains(query)
+                    || track.album.localizedCaseInsensitiveContains(query)
+                guard matchesQuery else { continue }
+            }
+
+            filtered.append(track)
+            if isDriveOffline {
+                filteredCachedDriveCount += 1
+            }
+            if track.duration > 0 {
+                totalDuration += track.duration
+            }
+            if isDrive && !isManuallyDownloaded {
+                downloadable.append(track)
+            }
+        }
+
+        catalogSnapshot = LibraryCatalogSnapshot(
+            allTracksCount: all.count,
+            filteredTracks: filtered,
+            filterCounts: [
+                .all: all.count,
+                .local: localCount,
+                .googleDrive: driveCount,
+                .driveOffline: driveOfflineCount
+            ],
+            filteredCachedDriveCount: filteredCachedDriveCount,
+            totalFilteredDuration: totalDuration,
+            hasAnyDriveTracks: driveCount > 0,
+            downloadableDriveTracks: downloadable
+        )
     }
 
     private var filterDropdownMenu: some View {
         Menu {
             ForEach(LibraryFilter.allCases) { filter in
-                let count = tracks(for: filter).count
+                let count = catalogSnapshot.filterCounts[filter] ?? 0
                 Button {
                     withAnimation(.snappy) {
                         selectedFilter = filter
@@ -147,7 +329,7 @@ struct LibraryView: View {
                 }
             }
         } label: {
-            Image(systemName: "line.3.horizontal.decrease")
+            Image(systemName: selectedFilter == .all ? "line.3.horizontal.decrease" : selectedFilter.systemImage)
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(selectedFilter == .all ? Color.primary : Color.accentColor)
                 .frame(width: 34, height: 34)
@@ -155,6 +337,69 @@ struct LibraryView: View {
         }
         .accessibilityLabel("Filter Library")
         .accessibilityValue(selectedFilter.rawValue)
+    }
+
+    private var shuffleToggleButton: some View {
+        let isShuffleOn = player.queue.isShuffleEnabled
+        return Button {
+            withAnimation(.snappy) {
+                player.toggleShuffle()
+            }
+        } label: {
+            Image(systemName: "shuffle")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(isShuffleOn ? Color.accentColor : Color.primary)
+                .frame(width: 34, height: 34)
+                .background(
+                    Circle()
+                        .fill(isShuffleOn ? Color.accentColor.opacity(0.16) : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Shuffle")
+        .accessibilityValue(isShuffleOn ? "On" : "Off, List Order")
+    }
+
+    private var downloadToolbarMenu: some View {
+        Menu {
+            if isBatchDownloading {
+                Text("Downloading \(min(batchDownloadCompleted + 1, max(1, batchDownloadTotal))) of \(batchDownloadTotal)…")
+
+                Button(role: .destructive) {
+                    cancelBatchDownload()
+                } label: {
+                    Label("Cancel Download", systemImage: "xmark.circle")
+                }
+            } else if downloadableDriveTracks.isEmpty {
+                Text("All Google Drive songs here are already downloaded")
+            } else {
+                Button {
+                    startBatchDownload(downloadableDriveTracks)
+                } label: {
+                    Label("Download All (\(downloadableDriveTracks.count))", systemImage: "arrow.down.circle")
+                }
+
+                Button {
+                    enterDownloadSelectionMode()
+                } label: {
+                    Label("Download Selected…", systemImage: "checkmark.circle")
+                }
+            }
+        } label: {
+            Group {
+                if isBatchDownloading {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(downloadableDriveTracks.isEmpty ? Color.secondary : Color.primary)
+                }
+            }
+            .frame(width: 34, height: 34)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Download Google Drive Music")
     }
 
     private var importMenu: some View {
@@ -213,91 +458,92 @@ struct LibraryView: View {
     }
 
     private var trackListView: some View {
-        List {
-            if let importMessage = library.lastImportMessage {
-                importBanner(message: importMessage)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
+        ScrollViewReader { scrollProxy in
+            List {
+                if isBatchDownloading {
+                    batchDownloadBanner
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
 
-            if selectedFilter != .all {
-                activeFilterBanner
-                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
+                if isSelectingForDownload {
+                    downloadSelectionBanner
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 6, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
 
-            if !filteredTracks.isEmpty {
-                quickActionsHeader
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 10, trailing: 16))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
+                if selectedFilter != .all && !isSelectingForDownload {
+                    activeFilterBanner
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
 
-            if isSearchingLibrary && !filteredTracks.isEmpty {
-                searchInGoogleDriveBanner
-                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 10, trailing: 16))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
+                if !filteredTracks.isEmpty && !isSearchingLibrary && !isSelectingForDownload {
+                    libraryStatsRow
+                        .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 6, trailing: 18))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
 
-            if filteredTracks.isEmpty {
-                Group {
-                    if isSearchingLibrary {
-                        ContentUnavailableView {
-                            Label("No Results for \"\(trimmedSearchQuery)\"", systemImage: "magnifyingglass")
-                        } description: {
-                            Text("Check the spelling or search your Google Drive. \"\(trimmedSearchQuery)\" will be copied so you can paste it in Google Drive's search bar.")
-                        } actions: {
-                            Button {
-                                openDrivePicker(searchQuery: trimmedSearchQuery)
-                            } label: {
-                                Label("Search \"\(trimmedSearchQuery)\" in Google Drive", systemImage: "externaldrive.fill.badge.icloud")
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.center)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .buttonBorderShape(.roundedRectangle(radius: 12))
-                            .controlSize(.large)
-                        }
-                    } else {
-                        ContentUnavailableView {
-                            Label("No \(selectedFilter.rawValue)", systemImage: selectedFilter.systemImage)
-                        } description: {
-                            Text("There are no tracks matching this filter yet.")
-                        } actions: {
-                            Button("Show All Music") {
-                                withAnimation(.snappy) {
-                                    selectedFilter = .all
+                if filteredTracks.isEmpty {
+                    Group {
+                        if isSearchingLibrary {
+                            ContentUnavailableView.search(text: trimmedSearchQuery)
+                        } else {
+                            ContentUnavailableView {
+                                Label("No \(selectedFilter.rawValue)", systemImage: selectedFilter.systemImage)
+                            } description: {
+                                Text("There are no tracks matching this filter yet.")
+                            } actions: {
+                                Button("Show All Music") {
+                                    withAnimation(.snappy) {
+                                        selectedFilter = .all
+                                    }
                                 }
+                                .buttonStyle(.bordered)
                             }
-                            .buttonStyle(.bordered)
                         }
                     }
+                    .padding(.vertical, isSearchingLibrary ? 20 : 32)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                } else {
+                    ForEach(filteredTracks) { track in
+                        libraryTrackRow(for: track)
+                            .id(track.id)
+                    }
                 }
-                .padding(.vertical, 32)
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-            } else {
-                ForEach(filteredTracks) { track in
-                    libraryTrackRow(for: track)
+
+                if isSearchingLibrary && !isSelectingForDownload {
+                    searchInGoogleDriveButton
+                        .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 16, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
                 }
             }
-        }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(Color(.systemBackground))
-        .refreshable {
-            await refreshDriveAlbums()
-        }
-        .overlay {
-            if library.isImporting {
-                ProgressView("Importing music...")
-                    .padding(20)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(Color(.systemBackground))
+            .refreshable {
+                await refreshDriveAlbums()
+            }
+            .onChange(of: pendingScrollToTrackID) { _, targetID in
+                guard let targetID, filteredTracks.contains(where: { $0.id == targetID }) else { return }
+                withAnimation(.snappy) {
+                    scrollProxy.scrollTo(targetID, anchor: .top)
+                }
+                pendingScrollToTrackID = nil
+            }
+            .overlay {
+                if library.isImporting {
+                    ProgressView("Importing music...")
+                        .padding(20)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+                }
             }
         }
     }
@@ -305,13 +551,22 @@ struct LibraryView: View {
     @ViewBuilder
     private func libraryTrackRow(for track: Track) -> some View {
         let driveFileId = track.driveFileId
-        let isOfflineDrive = track.source == .googleDrive && track.hasLocalFileOnDisk
-        let isCloudOnlyDrive = track.source == .googleDrive && !track.hasLocalFileOnDisk
+        let isDownloadedOffline = track.localRelativePath != nil
+            || (driveFileId.map { driveService.isDownloadedOffline(fileId: $0) } ?? false)
+        let isDownloadableDrive = track.source == .googleDrive && !isDownloadedOffline
         let isCached = driveFileId.map { driveService.isCached(fileId: $0) } ?? false
         let downloadProgress = driveFileId.flatMap { driveService.activeDownloads[$0] }
+        let isSelectedForDownload = selectedDownloadTrackIDs.contains(track.id)
+        let isHighlighted = isNewlyAddedHighlightLit && newlyAddedTrackIDs.contains(track.id)
 
         Button {
-            player.play(track: track, in: filteredTracks)
+            if isSelectingForDownload {
+                if isDownloadableDrive {
+                    toggleTrackSelection(track.id)
+                }
+            } else {
+                player.play(track: track, in: filteredTracks)
+            }
         } label: {
             TrackRowView(
                 track: track,
@@ -321,39 +576,26 @@ struct LibraryView: View {
                 showAlbumInSubtitle: false,
                 isCached: isCached,
                 downloadProgress: downloadProgress,
-                onDownloadOffline: isCloudOnlyDrive ? {
-                    Task { await downloadOffline(track) }
-                } : nil,
-                onRemoveOffline: (isOfflineDrive && driveFileId != nil) ? {
-                    if let fileId = driveFileId {
-                        driveService.removeOfflineCopy(fileId: fileId)
-                    }
-                } : nil,
-                deleteLabel: "Delete",
-                onDelete: {
-                    moveTrackToDeleted(track)
-                }
+                isSelectionMode: isSelectingForDownload,
+                isSelectable: isDownloadableDrive,
+                isSelected: isSelectedForDownload,
+                isNewlyAddedHighlighted: isHighlighted
             )
+            .equatable()
         }
         .buttonStyle(.plain)
+        .disabled(isSelectingForDownload && !isDownloadableDrive)
         .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
         .listRowSeparatorTint(Color.primary.opacity(0.08))
-        .alignmentGuide(.listRowSeparatorLeading) { _ in 44 }
+        .alignmentGuide(.listRowSeparatorLeading) { _ in isSelectingForDownload ? 80 : 44 }
         .listRowBackground(Color.clear)
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            Button(role: .destructive) {
-                moveTrackToDeleted(track)
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
-
-            if isCloudOnlyDrive {
-                Button {
-                    Task { await downloadOffline(track) }
+        .swipeActions(edge: .trailing, allowsFullSwipe: !isSelectingForDownload) {
+            if !isSelectingForDownload {
+                Button(role: .destructive) {
+                    moveTrackToDeleted(track)
                 } label: {
-                    Label("Download", systemImage: "arrow.down")
+                    Label("Delete", systemImage: "trash")
                 }
-                .tint(.blue)
             }
         }
     }
@@ -386,60 +628,35 @@ struct LibraryView: View {
         .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private var quickActionsHeader: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Button {
-                    player.playAll(filteredTracks, shuffled: false)
-                } label: {
-                    Label("Play", systemImage: "play.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    player.playAll(filteredTracks, shuffled: true)
-                } label: {
-                    Label("Shuffle", systemImage: "shuffle")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .foregroundStyle(Color.accentColor)
-                }
-                .buttonStyle(.plain)
+    private var libraryStatsRow: some View {
+        HStack(spacing: 6) {
+            Text("\(filteredTracks.count) \(filteredTracks.count == 1 ? "Song" : "Songs")")
+            if catalogSnapshot.hasAnyDriveTracks && selectedFilter != .local {
+                Text("·")
+                Text("\(catalogSnapshot.filteredCachedDriveCount) Cached")
             }
-
-            HStack {
-                Text("\(filteredTracks.count) \(filteredTracks.count == 1 ? "Song" : "Songs")")
-                if totalFilteredDuration > 0 {
-                    Text("·")
-                    Text(Track.formatTime(totalFilteredDuration))
-                        .monospacedDigit()
-                }
+            if catalogSnapshot.totalFilteredDuration > 0 {
+                Text("·")
+                Text(Track.formatTime(catalogSnapshot.totalFilteredDuration))
+                    .monospacedDigit()
             }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 2)
+            Spacer()
         }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
     }
 
-    private func importBanner(message: String) -> some View {
+    private func successToastBanner(message: String) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "checkmark")
+            Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
             Text(message)
-                .font(.footnote)
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(.primary)
-            Spacer()
+                .lineLimit(2)
+            Spacer(minLength: 4)
             Button {
-                withAnimation {
-                    library.lastImportMessage = nil
-                }
+                dismissToast()
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
@@ -447,12 +664,13 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(.regularMaterial, in: Capsule())
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
     }
 
-    private var searchInGoogleDriveBanner: some View {
+    private var searchInGoogleDriveButton: some View {
         Button {
             openDrivePicker(searchQuery: trimmedSearchQuery)
         } label: {
@@ -478,8 +696,8 @@ struct LibraryView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(Rectangle())
         }
@@ -488,10 +706,176 @@ struct LibraryView: View {
         .accessibilityHint("Copies the search keyword to your clipboard and opens Google Drive Picker.")
     }
 
+    private var batchDownloadBanner: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Downloading \(min(batchDownloadCompleted + 1, max(1, batchDownloadTotal))) of \(batchDownloadTotal)…")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.primary)
+            Spacer()
+            Button("Cancel", role: .destructive) {
+                cancelBatchDownload()
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.plain)
+            .foregroundStyle(.red)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var downloadSelectionBanner: some View {
+        HStack(spacing: 8) {
+            Label(
+                selectedDownloadableTracks.isEmpty
+                    ? "Select Google Drive songs to download"
+                    : "\(selectedDownloadableTracks.count) \(selectedDownloadableTracks.count == 1 ? "song" : "songs") selected",
+                systemImage: "arrow.down.circle"
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Color.accentColor)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: - Actions & Notifications
+
+    static func driveAdditionToastMessage(addedCount: Int, skippedDuplicateCount: Int) -> String {
+        var parts: [String] = []
+        if addedCount > 0 {
+            parts.append("Added \(addedCount) \(addedCount == 1 ? "song" : "songs") from Google Drive")
+        }
+        if skippedDuplicateCount > 0 {
+            parts.append("\(skippedDuplicateCount) already in library")
+        }
+        return parts.isEmpty ? "No songs were added." : parts.joined(separator: " • ")
+    }
+
+    private func handleNewlyAddedTracks(ids: [String], toastText: String) {
+        showToast(toastText)
+
+        guard !ids.isEmpty else { return }
+
+        let feedback = UINotificationFeedbackGenerator()
+        feedback.notificationOccurred(.success)
+
+        if let firstID = ids.first {
+            pendingScrollToTrackID = firstID
+        }
+        triggerNewlyAddedHighlight(for: ids)
+    }
+
+    private func showToast(_ message: String) {
+        toastDismissTask?.cancel()
+        toastMessage = message
+        toastDismissTask = Task {
+            try? await Task.sleep(for: .seconds(3.2))
+            guard !Task.isCancelled else { return }
+            dismissToast()
+        }
+    }
+
+    private func dismissToast() {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        toastMessage = nil
+    }
+
+    private func triggerNewlyAddedHighlight(for ids: [String]) {
+        newlyAddedHighlightTask?.cancel()
+        newlyAddedTrackIDs = Set(ids)
+        isNewlyAddedHighlightLit = false
+
+        newlyAddedHighlightTask = Task {
+            // Brief subtle 2-pulse highlight so newly added tracks stand out cleanly at the top.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            isNewlyAddedHighlightLit = true
+
+            try? await Task.sleep(for: .milliseconds(480))
+            guard !Task.isCancelled else { return }
+            isNewlyAddedHighlightLit = false
+
+            try? await Task.sleep(for: .milliseconds(340))
+            guard !Task.isCancelled else { return }
+            isNewlyAddedHighlightLit = true
+
+            try? await Task.sleep(for: .milliseconds(480))
+            guard !Task.isCancelled else { return }
+            isNewlyAddedHighlightLit = false
+
+            try? await Task.sleep(for: .milliseconds(380))
+            guard !Task.isCancelled else { return }
+            newlyAddedTrackIDs = []
+            newlyAddedHighlightTask = nil
+        }
+    }
+
     private func openDrivePicker(searchQuery: String? = nil) {
         drivePickerPresentation = DrivePickerPresentation(
             searchQuery: DriveFolderPickerSheet.normalizedSearchQuery(searchQuery)
         )
+    }
+
+    private func enterDownloadSelectionMode() {
+        selectedDownloadTrackIDs = []
+        withAnimation(.snappy) {
+            isSelectingForDownload = true
+        }
+    }
+
+    private func exitDownloadSelectionMode() {
+        selectedDownloadTrackIDs = []
+        withAnimation(.snappy) {
+            isSelectingForDownload = false
+        }
+    }
+
+    private func toggleTrackSelection(_ trackID: String) {
+        if selectedDownloadTrackIDs.contains(trackID) {
+            selectedDownloadTrackIDs.remove(trackID)
+        } else {
+            selectedDownloadTrackIDs.insert(trackID)
+        }
+    }
+
+    private func toggleSelectAllForDownload() {
+        if allDownloadableSelected {
+            selectedDownloadTrackIDs.removeAll()
+        } else {
+            selectedDownloadTrackIDs = Set(downloadableDriveTracks.map(\.id))
+        }
+    }
+
+    private func startDownloadSelected() {
+        let targets = selectedDownloadableTracks
+        exitDownloadSelectionMode()
+        startBatchDownload(targets)
+    }
+
+    private func startBatchDownload(_ targets: [Track]) {
+        guard !targets.isEmpty, !isBatchDownloading else { return }
+        batchDownloadTask?.cancel()
+        isBatchDownloading = true
+        batchDownloadTotal = targets.count
+        batchDownloadCompleted = 0
+
+        batchDownloadTask = Task {
+            await downloadTracksOffline(targets)
+        }
+    }
+
+    private func cancelBatchDownload() {
+        batchDownloadTask?.cancel()
+        batchDownloadTask = nil
+        isBatchDownloading = false
+        batchDownloadCompleted = 0
+        batchDownloadTotal = 0
     }
 
     private func moveTrackToDeleted(_ track: Track) {
@@ -506,28 +890,64 @@ struct LibraryView: View {
         player.removeTrackFromQueue(id: track.id)
     }
 
-    private func downloadOffline(_ track: Track) async {
-        guard let fileId = track.driveFileId else { return }
-        let matched = driveService.driveItem(forFileID: fileId)
-        let item = matched?.item ?? DriveItem(
-            id: fileId,
-            name: track.fileExtension.map { "\(track.title).\($0)" } ?? track.title,
-            mimeType: track.mimeType ?? "audio/mpeg",
-            size: track.fileSize,
-            modifiedTime: track.dateAdded,
-            fileExtension: track.fileExtension
-        )
-        let albumName = matched?.albumName ?? track.album
+    private func downloadTracksOffline(_ targets: [Track]) async {
+        defer {
+            isBatchDownloading = false
+            batchDownloadCompleted = 0
+            batchDownloadTotal = 0
+            batchDownloadTask = nil
+        }
 
-        do {
-            let saved = try await driveService.downloadForOffline(item: item, albumName: albumName)
+        var succeededCount = 0
+        var lastSavedTitle = ""
+        var failedCount = 0
+        var lastErrorMessage: String?
+
+        for track in targets {
+            if Task.isCancelled {
+                return
+            }
+            guard let fileId = track.driveFileId else {
+                batchDownloadCompleted += 1
+                continue
+            }
+            let matched = driveService.driveItem(forFileID: fileId)
+            let item = matched?.item ?? DriveItem(
+                id: fileId,
+                name: track.fileExtension.map { "\(track.title).\($0)" } ?? track.title,
+                mimeType: track.mimeType ?? "audio/mpeg",
+                size: track.fileSize,
+                modifiedTime: track.dateAdded,
+                fileExtension: track.fileExtension
+            )
+            let albumName = matched?.albumName ?? track.album
+
+            do {
+                let saved = try await driveService.downloadForOffline(item: item, albumName: albumName)
+                succeededCount += 1
+                lastSavedTitle = saved.title
+            } catch is CancellationError {
+                return
+            } catch {
+                failedCount += 1
+                lastErrorMessage = error.localizedDescription
+            }
+            batchDownloadCompleted += 1
+        }
+
+        guard !Task.isCancelled else { return }
+
+        if failedCount == 0 && succeededCount > 0 {
             alertTitle = "Saved Offline"
-            alertMessage = "Saved \"\(saved.title)\" for offline playback."
-        } catch is CancellationError {
-            return
-        } catch {
-            alertTitle = "Download Failed"
-            alertMessage = error.localizedDescription
+            alertMessage = succeededCount == 1
+                ? "Saved \"\(lastSavedTitle)\" for offline playback."
+                : "Saved \(succeededCount) songs for offline playback."
+        } else if failedCount > 0 {
+            let detail = lastErrorMessage ?? "Unknown error."
+            alertTitle = succeededCount > 0 ? "Download Finished with Errors" : "Download Failed"
+            alertMessage = succeededCount > 0
+                ? "Saved \(succeededCount) of \(targets.count) songs. \(failedCount) failed: \(detail)"
+                : detail
         }
     }
 

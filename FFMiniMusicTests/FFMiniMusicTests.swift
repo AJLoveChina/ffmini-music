@@ -86,6 +86,32 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(queue.currentIndex, 4)
     }
 
+    func testManualNextAlwaysAvailableInListAndShuffleModes() {
+        let tracks = [
+            Track(id: "t1", title: "One", source: .localFile),
+            Track(id: "t2", title: "Two", source: .localFile),
+            Track(id: "t3", title: "Three", source: .localFile)
+        ]
+
+        // List mode with repeat off: manual Next wraps cleanly from last track back to first.
+        var listQueue = PlaybackQueue()
+        listQueue.repeatMode = .off
+        listQueue.setQueue(tracks, startingAt: "t3")
+        XCTAssertEqual(listQueue.advance(manual: true)?.id, "t1")
+
+        // Shuffle mode with repeat off: manual Next at end reshuffles and never returns nil or repeats the last song.
+        var shuffleQueue = PlaybackQueue()
+        shuffleQueue.repeatMode = .off
+        shuffleQueue.isShuffleEnabled = true
+        shuffleQueue.setQueue(tracks, startingAt: "t1")
+        _ = shuffleQueue.selectTrack(at: tracks.count - 1)
+        let lastIDBeforeWrap = shuffleQueue.currentTrack?.id
+        let nextTrack = shuffleQueue.advance(manual: true)
+        XCTAssertNotNil(nextTrack)
+        XCTAssertNotEqual(nextTrack?.id, lastIDBeforeWrap)
+        XCTAssertEqual(Set(shuffleQueue.activeTracks.map(\.id)), Set(tracks.map(\.id)))
+    }
+
     // MARK: - DriveQueryBuilder & DriveItem Tests
 
     func testDriveQueryEscaping() {
@@ -511,6 +537,8 @@ final class FFMiniMusicTests: XCTestCase {
     // MARK: - Unified Library Track Catalog Tests
 
     func testLibraryTrackCatalogCombinesLocalAndUndownloadedDriveTracksWithoutDuplicates() {
+        let newerDate = Date(timeIntervalSince1970: 1_750_000_200)
+        let middleDate = Date(timeIntervalSince1970: 1_750_000_100)
         let localTrack = Track(
             id: "local-1",
             title: "Phone Song",
@@ -518,7 +546,8 @@ final class FFMiniMusicTests: XCTestCase {
             album: "Phone Album",
             duration: 210,
             source: .localFile,
-            localRelativePath: "LocalMusic/local-1.mp3"
+            localRelativePath: "LocalMusic/local-1.mp3",
+            dateAdded: newerDate
         )
         let offlineDriveTrack = Track(
             id: "gdrive-file-1",
@@ -529,7 +558,8 @@ final class FFMiniMusicTests: XCTestCase {
             source: .googleDrive,
             localRelativePath: "DriveOffline/file-1.mp3",
             driveFileId: "file-1",
-            fileExtension: "mp3"
+            fileExtension: "mp3",
+            dateAdded: middleDate
         )
 
         let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
@@ -1046,16 +1076,20 @@ final class FFMiniMusicTests: XCTestCase {
         let created = await service.addPickedFiles([item1, item2], albumName: "Picked Mix")
         XCTAssertEqual(created.name, "Picked Mix")
         XCTAssertEqual(created.items.map(\.id), ["f1", "f2"])
+        let originalF1DateAdded = try XCTUnwrap(created.items.first?.dateAdded)
 
-        // Merging into existing album deduplicates f1 and appends f3.
-        let merged = await service.addPickedFiles([item1, item3], albumName: "Picked Mix", existingAlbumID: created.id)
-        XCTAssertEqual(merged.id, created.id)
-        XCTAssertEqual(merged.items.map(\.id), ["f1", "f2", "f3"])
+        // Merging into existing album deduplicates f1 and prepends newly added f3 to the top.
+        let mergeResult = await service.addPickedFilesWithSummary([item1, item3], albumName: "Picked Mix", existingAlbumID: created.id)
+        XCTAssertEqual(mergeResult.album.id, created.id)
+        XCTAssertEqual(mergeResult.album.items.map(\.id), ["f3", "f1", "f2"])
+        XCTAssertEqual(mergeResult.addedTrackIDs, ["gdrive-f3"])
+        XCTAssertEqual(mergeResult.skippedDuplicateCount, 1)
 
-        // Refresh under drive.file updates f1's name and prunes trashed f2 and 404 f3.
+        // Refresh under drive.file updates f1's name, preserves its dateAdded, and prunes trashed f2 and 404 f3.
         let refreshed = try await service.refreshDriveAlbum(id: created.id)
         XCTAssertEqual(refreshed.items.map(\.id), ["f1"])
         XCTAssertEqual(refreshed.items.first?.displayTitle, "01 Renamed")
+        XCTAssertEqual(refreshed.items.first?.dateAdded, originalF1DateAdded)
     }
 
     @MainActor
@@ -1326,6 +1360,170 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(
             DriveFolderPickerSheet(initialSearchQuery: "  Nocturne ").initialSearchQuery,
             "Nocturne"
+        )
+    }
+
+    func testDriveOfflineIncludesCachedAndDownloadedTracksAndFilterIconsMatch() {
+        let localTrack = Track(
+            id: "local-1",
+            title: "Local Song",
+            source: .localFile,
+            localRelativePath: "Music/local.mp3"
+        )
+        let cloudOnlyTrack = Track(
+            id: "gdrive-cloud-1",
+            title: "Cloud Only",
+            source: .googleDrive,
+            driveFileId: "cloud-1"
+        )
+        let cachedOnlyTrack = Track(
+            id: "gdrive-cached-1",
+            title: "Cached Drive",
+            source: .googleDrive,
+            driveFileId: "cached-1"
+        )
+        let downloadedTrack = Track(
+            id: "gdrive-offline-1",
+            title: "Downloaded Drive",
+            source: .googleDrive,
+            driveFileId: "offline-1"
+        )
+
+        let cachedIDs: Set<String> = ["cached-1"]
+        let offlineIDs: Set<String> = ["offline-1"]
+        let all = [localTrack, cloudOnlyTrack, cachedOnlyTrack, downloadedTrack]
+
+        let offlineFiltered = all.filter { track in
+            LibraryTrackCatalog.isDriveTrackOffline(
+                track,
+                isCached: { cachedIDs.contains($0) },
+                isDownloadedOffline: { offlineIDs.contains($0) }
+            )
+        }
+        XCTAssertEqual(offlineFiltered.map(\.id), ["gdrive-cached-1", "gdrive-offline-1"])
+
+        let downloadable = LibraryTrackCatalog.downloadableDriveTracks(
+            from: all,
+            isDownloadedOffline: { offlineIDs.contains($0) }
+        )
+        XCTAssertEqual(downloadable.map(\.id), ["gdrive-cloud-1", "gdrive-cached-1"])
+
+        XCTAssertEqual(LibraryFilter.local.systemImage, "iphone")
+        XCTAssertEqual(LibraryFilter.googleDrive.systemImage, "icloud")
+        XCTAssertEqual(LibraryFilter.driveOffline.systemImage, "checkmark.icloud.fill")
+        XCTAssertEqual(TrackSource.localFile.systemImage, "iphone")
+        XCTAssertEqual(TrackSource.googleDrive.systemImage, "icloud")
+    }
+
+    func testNewlyAddedDriveAndLocalTracksAppearAtTopOfAllMusic() {
+        let oldModifiedTime = Date(timeIntervalSince1970: 1_577_836_800) // 2020-01-01
+        let t1 = Date(timeIntervalSince1970: 1_750_000_000)
+        let t2 = Date(timeIntervalSince1970: 1_750_000_100)
+        let t3 = Date(timeIntervalSince1970: 1_750_000_200)
+
+        let olderLocal = Track(
+            id: "local-old",
+            title: "Older Local",
+            source: .localFile,
+            localRelativePath: "LocalMusic/old.mp3",
+            dateAdded: t1
+        )
+        let newestLocal = Track(
+            id: "local-new",
+            title: "Newest Local",
+            source: .localFile,
+            localRelativePath: "LocalMusic/new.mp3",
+            dateAdded: t3
+        )
+        let newlyPickedDrive = DriveItem(
+            id: "drive-new",
+            name: "Classic 2020 File.mp3",
+            mimeType: "audio/mpeg",
+            size: 4_000_000,
+            modifiedTime: oldModifiedTime,
+            fileExtension: "mp3",
+            dateAdded: t2
+        )
+        let driveAlbum = DriveAlbum(
+            id: "picker-1",
+            name: "Google Drive Music",
+            items: [newlyPickedDrive],
+            dateAdded: t1,
+            lastRefreshed: t2
+        )
+
+        let combined = LibraryTrackCatalog.combinedTracks(
+            localTracks: [newestLocal, olderLocal],
+            driveAlbums: [driveAlbum],
+            offlinePathProvider: { _ in nil }
+        )
+
+        // Newest local (t3) -> newly picked Drive track (t2, despite old 2020 modifiedTime) -> older local (t1).
+        XCTAssertEqual(combined.map(\.id), ["local-new", "gdrive-drive-new", "local-old"])
+    }
+
+    @MainActor
+    func testPlaybackStatePersistsAndRestoresLazilyWithoutWakingAudio() {
+        let suiteName = "ffmini.test.playback.restore.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let track1 = Track(id: "t1", title: "Track One", duration: 200, source: .localFile)
+        let track2 = Track(id: "t2", title: "Track Two", duration: 180, source: .localFile)
+        let catalog = [track1, track2]
+
+        // Pre-seed a saved playback state (e.g., from previous app session).
+        let savedState = PersistedPlaybackState(
+            trackID: "t2",
+            position: 74.5,
+            duration: 180,
+            isShuffleEnabled: true,
+            repeatMode: .all
+        )
+        let encoded = try! JSONEncoder().encode(savedState)
+        defaults.set(encoded, forKey: AudioPlayerService.persistedPlaybackStateDefaultsKey)
+
+        // Fresh player restores track, position, shuffle, and repeat mode lazily (paused, no active time observer).
+        let player = AudioPlayerService(userDefaults: defaults)
+        XCTAssertTrue(player.restoreLastPlaybackState(from: catalog))
+        XCTAssertEqual(player.currentTrack?.id, "t2")
+        XCTAssertEqual(player.currentTime, 74.5, accuracy: 0.01)
+        XCTAssertEqual(player.duration, 180, accuracy: 0.01)
+        XCTAssertEqual(player.status, .paused)
+        XCTAssertTrue(player.queue.isShuffleEnabled)
+        XCTAssertEqual(player.queue.repeatMode, .all)
+        XCTAssertFalse(player.isTimeObserverActive)
+
+        // Scrubbing while lazily restored updates position and persists cleanly without starting audio.
+        player.seek(to: 120.0)
+        XCTAssertEqual(player.currentTime, 120.0, accuracy: 0.01)
+        XCTAssertEqual(player.status, .paused)
+
+        // A second cold launch restores the updated seek position (120.0s).
+        let secondPlayer = AudioPlayerService(userDefaults: defaults)
+        XCTAssertTrue(secondPlayer.restoreLastPlaybackState(from: catalog))
+        XCTAssertEqual(secondPlayer.currentTrack?.id, "t2")
+        XCTAssertEqual(secondPlayer.currentTime, 120.0, accuracy: 0.01)
+
+        // If the saved track was deleted from the library, restore safely returns false.
+        let thirdPlayer = AudioPlayerService(userDefaults: defaults)
+        XCTAssertFalse(thirdPlayer.restoreLastPlaybackState(from: [track1]))
+        XCTAssertNil(thirdPlayer.currentTrack)
+    }
+
+    @MainActor
+    func testDriveAdditionToastMessageFormatting() {
+        XCTAssertEqual(
+            LibraryView.driveAdditionToastMessage(addedCount: 1, skippedDuplicateCount: 0),
+            "Added 1 song from Google Drive"
+        )
+        XCTAssertEqual(
+            LibraryView.driveAdditionToastMessage(addedCount: 3, skippedDuplicateCount: 1),
+            "Added 3 songs from Google Drive • 1 already in library"
+        )
+        XCTAssertEqual(
+            LibraryView.driveAdditionToastMessage(addedCount: 0, skippedDuplicateCount: 2),
+            "2 already in library"
         )
     }
 }

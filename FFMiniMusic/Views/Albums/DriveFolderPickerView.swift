@@ -4,6 +4,7 @@ import UIKit
 
 struct DriveFolderPickerSheet: View {
     let initialSearchQuery: String?
+    let onTracksAdded: ((_ addedTrackIDs: [String], _ skippedDuplicateCount: Int) -> Void)?
 
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(GoogleDriveService.self) private var driveService
@@ -17,8 +18,12 @@ struct DriveFolderPickerSheet: View {
     @State private var isLoadingSelection = false
     @State private var hasCopiedSearchQuery = false
 
-    init(initialSearchQuery: String? = nil) {
+    init(
+        initialSearchQuery: String? = nil,
+        onTracksAdded: ((_ addedTrackIDs: [String], _ skippedDuplicateCount: Int) -> Void)? = nil
+    ) {
         self.initialSearchQuery = Self.normalizedSearchQuery(initialSearchQuery)
+        self.onTracksAdded = onTracksAdded
     }
 
     static func normalizedSearchQuery(_ raw: String?) -> String? {
@@ -263,11 +268,12 @@ struct DriveFolderPickerSheet: View {
         defer { isSaving = false }
 
         let existing = driveService.driveAlbums.first
-        _ = await driveService.addPickedFiles(
+        let result = await driveService.addPickedFilesWithSummary(
             parsed.audioItems,
             albumName: existing?.name ?? "Google Drive Music",
             existingAlbumID: existing?.id
         )
+        onTracksAdded?(result.addedTrackIDs, result.skippedDuplicateCount)
         dismiss()
     }
 }

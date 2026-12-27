@@ -48,6 +48,16 @@ enum PlaybackStatus: Equatable, Sendable {
     }
 }
 
+/// Lightweight (~100-byte) snapshot persisted in `UserDefaults` so relaunching the app
+/// restores the last track and playback position without serializing large queues or waking audio.
+struct PersistedPlaybackState: Codable, Equatable, Sendable {
+    let trackID: String
+    let position: TimeInterval
+    let duration: TimeInterval
+    let isShuffleEnabled: Bool
+    let repeatMode: RepeatMode
+}
+
 struct PlaybackQueue: Sendable {
     private(set) var originalTracks: [Track] = []
     private(set) var activeTracks: [Track] = []
@@ -145,8 +155,13 @@ struct PlaybackQueue: Sendable {
             return activeTracks[next]
         }
 
-        if repeatMode == .all || (manual && repeatMode == .one) {
-            currentIndex = 0
+        if manual || repeatMode == .all {
+            if isShuffleEnabled, activeTracks.count > 1 {
+                let lastPlayedID = activeTracks[current].id
+                reshuffleAvoidingLeadingTrackID(lastPlayedID)
+            } else {
+                currentIndex = 0
+            }
             return activeTracks[0]
         }
 
@@ -187,5 +202,20 @@ struct PlaybackQueue: Sendable {
             activeTracks = originalTracks.shuffled()
             currentIndex = 0
         }
+    }
+
+    private mutating func reshuffleAvoidingLeadingTrackID(_ avoidTrackID: String) {
+        guard originalTracks.count > 1 else {
+            activeTracks = originalTracks
+            currentIndex = activeTracks.isEmpty ? nil : 0
+            return
+        }
+        var shuffled = originalTracks.shuffled()
+        if shuffled.first?.id == avoidTrackID,
+           let swapIndex = shuffled.indices.dropFirst().first(where: { shuffled[$0].id != avoidTrackID }) {
+            shuffled.swapAt(0, swapIndex)
+        }
+        activeTracks = shuffled
+        currentIndex = 0
     }
 }

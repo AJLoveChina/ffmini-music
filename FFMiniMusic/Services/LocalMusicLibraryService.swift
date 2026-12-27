@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct ImportSummary: Sendable {
     var importedCount: Int = 0
+    var importedTrackIDs: [String] = []
     var skippedDuplicateCount: Int = 0
     var skippedUnsupportedCount: Int = 0
     var failedCount: Int = 0
@@ -12,7 +13,7 @@ struct ImportSummary: Sendable {
     var message: String {
         var parts: [String] = []
         if importedCount > 0 {
-            parts.append("Imported \(importedCount) \(importedCount == 1 ? "track" : "tracks")")
+            parts.append("Added \(importedCount) \(importedCount == 1 ? "song" : "songs")")
         }
         if skippedDuplicateCount > 0 {
             parts.append("\(skippedDuplicateCount) already in library")
@@ -23,7 +24,7 @@ struct ImportSummary: Sendable {
         if failedCount > 0 {
             parts.append("\(failedCount) failed")
         }
-        return parts.isEmpty ? "No tracks were imported." : parts.joined(separator: " • ")
+        return parts.isEmpty ? "No songs were added." : parts.joined(separator: " • ")
     }
 }
 
@@ -34,6 +35,7 @@ final class LocalMusicLibraryService {
     private(set) var deletedTracks: [DeletedTrack] = []
     private(set) var deletedTrackIDs: Set<String> = []
     private(set) var deletedDriveFileIDs: Set<String> = []
+    private(set) var catalogRevision: Int = 0
     private(set) var isImporting = false
     var lastImportMessage: String?
 
@@ -83,6 +85,7 @@ final class LocalMusicLibraryService {
     func loadTracks() {
         guard fileManager.fileExists(atPath: libraryIndexURL.path) else {
             tracks = []
+            catalogRevision &+= 1
             return
         }
         do {
@@ -108,15 +111,18 @@ final class LocalMusicLibraryService {
                 }
             }
             tracks = decoded.sorted { $0.dateAdded > $1.dateAdded }
+            catalogRevision &+= 1
             if didRepairAny {
                 saveTracks()
             }
         } catch {
             tracks = []
+            catalogRevision &+= 1
         }
     }
 
     private func saveTracks() {
+        catalogRevision &+= 1
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -162,6 +168,7 @@ final class LocalMusicLibraryService {
     private func rebuildDeletedIndexes() {
         deletedTrackIDs = Set(deletedTracks.map(\.id))
         deletedDriveFileIDs = Set(deletedTracks.compactMap(\.driveFileId))
+        catalogRevision &+= 1
     }
 
     func isTrackDeleted(id: String) -> Bool {
@@ -223,6 +230,7 @@ final class LocalMusicLibraryService {
                 )
 
                 tracks.insert(track, at: 0)
+                summary.importedTrackIDs.insert(track.id, at: 0)
                 summary.importedCount += 1
             } catch {
                 summary.failedCount += 1
@@ -230,7 +238,6 @@ final class LocalMusicLibraryService {
         }
 
         saveTracks()
-        lastImportMessage = summary.message
         return summary
     }
 

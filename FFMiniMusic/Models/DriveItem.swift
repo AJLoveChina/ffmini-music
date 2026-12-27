@@ -19,6 +19,25 @@ struct DriveItem: Identifiable, Codable, Hashable, Sendable {
     let size: Int64?
     let modifiedTime: Date?
     let fileExtension: String?
+    var dateAdded: Date?
+
+    init(
+        id: String,
+        name: String,
+        mimeType: String,
+        size: Int64?,
+        modifiedTime: Date?,
+        fileExtension: String?,
+        dateAdded: Date? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.mimeType = mimeType
+        self.size = size
+        self.modifiedTime = modifiedTime
+        self.fileExtension = fileExtension
+        self.dateAdded = dateAdded
+    }
 
     var isFolder: Bool {
         mimeType == Self.folderMimeType

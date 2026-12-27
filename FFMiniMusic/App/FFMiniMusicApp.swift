@@ -19,6 +19,14 @@ struct FFMiniMusicApp: App {
             drive.updateAuthorizer(from: user)
         }
 
+        let initialTracks = LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: drive.driveAlbums,
+            deletedTrackIDs: library.deletedTrackIDs,
+            offlinePathProvider: { drive.offlineRelativePath(forFileID: $0) }
+        )
+        player.restoreLastPlaybackState(from: initialTracks)
+
         _libraryService = State(initialValue: library)
         _googleAuthService = State(initialValue: auth)
         _googleDriveService = State(initialValue: drive)

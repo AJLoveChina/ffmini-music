@@ -135,7 +135,7 @@ struct DriveAlbum: Identifiable, Codable, Hashable, Sendable {
             item.toTrack(
                 albumName: name,
                 offlineRelativePath: offlinePathProvider(item.id),
-                dateAdded: item.modifiedTime ?? dateAdded
+                dateAdded: item.dateAdded ?? item.modifiedTime ?? dateAdded
             )
         }
     }
@@ -189,7 +189,7 @@ enum LibraryAlbumDestination: Hashable, Sendable {
 
 enum LibraryTrackCatalog {
     /// Combines persisted local/offline library tracks with all tracks from added Google Drive albums,
-    /// including cloud-only tracks that have not been downloaded yet.
+    /// including cloud-only tracks that have not been downloaded yet, sorted newest-added first.
     /// When a Google Drive track has already been downloaded offline into `localTracks`, the richer
     /// offline entry (with extracted metadata, duration, and artwork) is kept and deduplicated by ID.
     /// Tracks whose IDs appear in `deletedTrackIDs` are excluded (they live in the Deleted album).
@@ -200,11 +200,15 @@ enum LibraryTrackCatalog {
         offlinePathProvider: (String) -> String?
     ) -> [Track] {
         var albumNameByTrackID: [String: String] = [:]
+        var driveDateAddedByTrackID: [String: Date] = [:]
         for album in driveAlbums {
             for item in album.items {
                 let trackID = "gdrive-\(item.id)"
                 if albumNameByTrackID[trackID] == nil {
                     albumNameByTrackID[trackID] = album.name
+                }
+                if driveDateAddedByTrackID[trackID] == nil, let added = item.dateAdded {
+                    driveDateAddedByTrackID[trackID] = added
                 }
             }
         }
@@ -215,10 +219,14 @@ enum LibraryTrackCatalog {
 
         for var track in localTracks {
             guard !deletedTrackIDs.contains(track.id) else { continue }
-            if track.source == .googleDrive,
-               track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let fallbackAlbum = albumNameByTrackID[track.id] {
-                track.album = fallbackAlbum
+            if track.source == .googleDrive {
+                if track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let fallbackAlbum = albumNameByTrackID[track.id] {
+                    track.album = fallbackAlbum
+                }
+                if let driveAdded = driveDateAddedByTrackID[track.id], driveAdded > track.dateAdded {
+                    track.dateAdded = driveAdded
+                }
             }
             if seenIDs.insert(track.id).inserted {
                 result.append(track)
@@ -234,6 +242,40 @@ enum LibraryTrackCatalog {
             }
         }
 
-        return result
+        return result.sorted { $0.dateAdded > $1.dateAdded }
+    }
+
+    /// Returns true if a Google Drive track is available for offline playback —
+    /// either manually downloaded offline or present in the temporary playback cache.
+    /// Uses O(1) in-memory index lookups (no disk I/O) so filtering scales smoothly to very large lists.
+    static func isDriveTrackOffline(
+        _ track: Track,
+        isCached: (String) -> Bool,
+        isDownloadedOffline: (String) -> Bool = { _ in false }
+    ) -> Bool {
+        guard track.source == .googleDrive else { return false }
+        if track.localRelativePath != nil {
+            return true
+        }
+        guard let fileId = track.driveFileId else { return false }
+        return isDownloadedOffline(fileId) || isCached(fileId)
+    }
+
+    /// Returns Google Drive tracks that are not yet manually saved for offline playback.
+    /// Uses O(1) in-memory index checks (no disk I/O) for smooth large-list performance.
+    static func downloadableDriveTracks(
+        from tracks: [Track],
+        isDownloadedOffline: (String) -> Bool = { _ in false }
+    ) -> [Track] {
+        tracks.filter { track in
+            guard track.source == .googleDrive else { return false }
+            if track.localRelativePath != nil {
+                return false
+            }
+            if let fileId = track.driveFileId, isDownloadedOffline(fileId) {
+                return false
+            }
+            return true
+        }
     }
 }
