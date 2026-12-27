@@ -1025,9 +1025,14 @@ final class GoogleDriveService: DriveAudioResolving {
         }
 
         let ext = track.fileExtension ?? "mp3"
-        let destination = cacheDirectory.appendingPathComponent("\(fileId).\(ext)")
+        let filename = "\(fileId).\(ext)"
+        let destination = offlineDirectory.appendingPathComponent(filename)
         try await downloadMedia(fileId: fileId, expectedSize: track.fileSize, to: destination, progress: progress)
         touchFile(destination)
+
+        var cachedTrack = track
+        cachedTrack.localRelativePath = "DriveOffline/\(filename)"
+        libraryService?.registerOfflineDriveTrack(cachedTrack)
         enforceCacheLimit(protectedFileIDs: [fileId])
         return destination
     }
@@ -1085,6 +1090,9 @@ final class GoogleDriveService: DriveAudioResolving {
         if let url = existingFileURL(forFileID: fileId, in: offlineDirectory) {
             try? fileManager.removeItem(at: url)
         }
+        if let cachedURL = existingFileURL(forFileID: fileId, in: cacheDirectory) {
+            try? fileManager.removeItem(at: cachedURL)
+        }
         libraryService?.removeOfflineDriveTrack(driveFileId: fileId)
         refreshStorageIndexes()
     }
@@ -1096,14 +1104,13 @@ final class GoogleDriveService: DriveAudioResolving {
         enforceCacheLimit(protectedFileIDs: protectedFileIDs)
     }
 
-    /// Enforces the shared max cache budget across temporary playback cache (`DriveAudioCache`)
-    /// and downloaded Drive tracks (`DriveOffline`).
+    /// Enforces a single unified max cache budget across all cached and manually downloaded
+    /// Google Drive tracks (`DriveOffline` and any legacy `DriveAudioCache` files).
     ///
     /// Eviction order:
-    /// 1. Deduplicate any temporary cache copy that already exists in `DriveOffline`.
-    /// 2. Evict least-recently-used temporary cache files first (`DriveAudioCache`).
-    /// 3. If still over the limit, evict least-recently-used downloaded Drive tracks (`DriveOffline`),
-    ///    keeping them in the user's Library as cloud Drive tracks.
+    /// 1. Deduplicate any legacy `DriveAudioCache` copy that already exists in `DriveOffline`.
+    /// 2. Evict least-recently-used tracks across the entire unified pool equally, keeping them
+    ///    in the user's Library as cloud Drive tracks.
     /// Files in `protectedFileIDs` (e.g., the currently playing or just-downloaded track) are spared.
     func enforceCacheLimit(protectedFileIDs: Set<String> = []) {
         let limit = maxCacheSizeBytes
@@ -1112,42 +1119,32 @@ final class GoogleDriveService: DriveAudioResolving {
             return
         }
 
-        var offlineEntries = cachedEntries(in: offlineDirectory)
+        let offlineEntries = cachedEntries(in: offlineDirectory, isOfflineDirectory: true)
         let offlineIDs = Set(offlineEntries.map(\.fileId))
 
-        var tempEntries: [CachedFileEntry] = []
-        for entry in cachedEntries(in: cacheDirectory) {
+        var allEntries: [CachedFileEntry] = offlineEntries
+        for entry in cachedEntries(in: cacheDirectory, isOfflineDirectory: false) {
             if offlineIDs.contains(entry.fileId) {
                 try? fileManager.removeItem(at: entry.url)
             } else {
-                tempEntries.append(entry)
+                allEntries.append(entry)
             }
         }
 
-        var totalBytes = tempEntries.reduce(0) { $0 + $1.size } + offlineEntries.reduce(0) { $0 + $1.size }
+        var totalBytes = allEntries.reduce(0) { $0 + $1.size }
         if totalBytes <= limit {
             refreshStorageIndexes()
             return
         }
 
-        // Tier 1: Evict temporary playback cache (least recently used first).
-        tempEntries.sort { $0.lastUsed < $1.lastUsed }
-        for entry in tempEntries {
+        // Unified LRU eviction: treat cached and manually downloaded Drive tracks equally.
+        allEntries.sort { $0.lastUsed < $1.lastUsed }
+        for entry in allEntries {
             guard totalBytes > limit else { break }
             guard !protectedFileIDs.contains(entry.fileId) else { continue }
             if (try? fileManager.removeItem(at: entry.url)) != nil {
                 totalBytes -= entry.size
-            }
-        }
-
-        // Tier 2: If still over budget, evict downloaded Drive tracks (least recently used first).
-        if totalBytes > limit {
-            offlineEntries.sort { $0.lastUsed < $1.lastUsed }
-            for entry in offlineEntries {
-                guard totalBytes > limit else { break }
-                guard !protectedFileIDs.contains(entry.fileId) else { continue }
-                if (try? fileManager.removeItem(at: entry.url)) != nil {
-                    totalBytes -= entry.size
+                if entry.isOfflineDirectory {
                     libraryService?.removeOfflineDriveTrack(driveFileId: entry.fileId)
                 }
             }
@@ -1156,14 +1153,108 @@ final class GoogleDriveService: DriveAudioResolving {
         refreshStorageIndexes()
     }
 
+    struct CacheDownloadEstimate: Equatable, Sendable {
+        let trackCount: Int
+        let currentUsedBytes: Int64
+        let estimatedDownloadBytes: Int64
+        let maxCacheBytes: Int64
+        let unknownSizeCount: Int
+
+        var projectedTotalBytes: Int64 {
+            currentUsedBytes + estimatedDownloadBytes
+        }
+
+        var exceedsCacheLimit: Bool {
+            guard trackCount > 0, maxCacheBytes > 0 else { return false }
+            if projectedTotalBytes > maxCacheBytes {
+                return true
+            }
+            if currentUsedBytes >= maxCacheBytes {
+                return true
+            }
+            if unknownSizeCount > 0 && projectedTotalBytes >= maxCacheBytes {
+                return true
+            }
+            return false
+        }
+
+        var batchAloneExceedsCacheLimit: Bool {
+            maxCacheBytes > 0 && estimatedDownloadBytes > maxCacheBytes
+        }
+
+        var warningMessage: String {
+            let songsText = trackCount == 1 ? "song" : "songs"
+            let limitText = ByteCountFormatter.string(fromByteCount: maxCacheBytes, countStyle: .file)
+            let usedText = ByteCountFormatter.string(fromByteCount: currentUsedBytes, countStyle: .file)
+
+            guard estimatedDownloadBytes > 0 else {
+                return "Your cache is already using \(usedText) of your \(limitText) max cache limit. Downloading \(trackCount) \(songsText) will exceed the limit and automatically remove older cached tracks."
+            }
+
+            let downloadText = ByteCountFormatter.string(fromByteCount: estimatedDownloadBytes, countStyle: .file)
+            let projectedText = ByteCountFormatter.string(fromByteCount: projectedTotalBytes, countStyle: .file)
+            let sizeQualifier = unknownSizeCount > 0 ? "at least \(downloadText)" : "about \(downloadText)"
+
+            if batchAloneExceedsCacheLimit {
+                return "Downloading \(trackCount) \(songsText) (\(sizeQualifier)) exceeds your \(limitText) max cache limit (currently using \(usedText)). Older cached tracks will be removed automatically during download, so not all of these songs can stay cached at once. You can raise the limit in Settings."
+            }
+
+            return "Downloading \(trackCount) \(songsText) (\(sizeQualifier)) will bring your cache to \(projectedText), exceeding your \(limitText) max cache limit. Older cached tracks will be removed automatically to stay within the limit."
+        }
+    }
+
+    /// Estimates the cache impact of manually downloading the given Drive tracks so the UI can warn
+    /// the user before starting if the download will hit or exceed the configured max cache limit.
+    func estimateCacheImpact(for tracks: [Track]) -> CacheDownloadEstimate {
+        var seenFileIDs = Set<String>()
+        var pendingCount = 0
+        var downloadBytes: Int64 = 0
+        var unknownSizeCount = 0
+
+        for track in tracks {
+            guard track.source == .googleDrive,
+                  let fileId = track.driveFileId,
+                  !fileId.isEmpty,
+                  seenFileIDs.insert(fileId).inserted else {
+                continue
+            }
+            if track.localRelativePath != nil || isAvailableOffline(fileId: fileId) {
+                continue
+            }
+
+            pendingCount += 1
+            let resolvedSize = (track.fileSize ?? 0) > 0
+                ? track.fileSize
+                : driveItem(forFileID: fileId)?.item.size
+            if let size = resolvedSize, size > 0 {
+                downloadBytes += size
+            } else {
+                unknownSizeCount += 1
+            }
+        }
+
+        return CacheDownloadEstimate(
+            trackCount: pendingCount,
+            currentUsedBytes: totalCacheSizeBytes,
+            estimatedDownloadBytes: downloadBytes,
+            maxCacheBytes: maxCacheSizeBytes,
+            unknownSizeCount: unknownSizeCount
+        )
+    }
+
+    func estimateCacheImpact(for items: [DriveItem]) -> CacheDownloadEstimate {
+        estimateCacheImpact(for: items.map { $0.toTrack() })
+    }
+
     private struct CachedFileEntry {
         let fileId: String
         let url: URL
         let size: Int64
         let lastUsed: Date
+        let isOfflineDirectory: Bool
     }
 
-    private func cachedEntries(in directory: URL) -> [CachedFileEntry] {
+    private func cachedEntries(in directory: URL, isOfflineDirectory: Bool) -> [CachedFileEntry] {
         guard let files = try? fileManager.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
@@ -1176,7 +1267,13 @@ final class GoogleDriveService: DriveAudioResolving {
             let size = Int64(values?.fileSize ?? 0)
             let lastUsed = values?.contentModificationDate ?? .distantPast
             let fileId = url.deletingPathExtension().lastPathComponent
-            return CachedFileEntry(fileId: fileId, url: url, size: size, lastUsed: lastUsed)
+            return CachedFileEntry(
+                fileId: fileId,
+                url: url,
+                size: size,
+                lastUsed: lastUsed,
+                isOfflineDirectory: isOfflineDirectory
+            )
         }
     }
 

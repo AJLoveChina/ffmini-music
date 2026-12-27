@@ -14,7 +14,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
         case .all: return "music.note.list"
         case .local: return "iphone"
         case .googleDrive: return "icloud"
-        case .driveOffline: return "checkmark.icloud.fill"
+        case .driveOffline: return "checkmark.icloud"
         }
     }
 }
@@ -57,6 +57,12 @@ struct LibraryView: View {
         let searchQuery: String
     }
 
+    private struct PendingDownloadConfirmation {
+        let targets: [Track]
+        let estimate: GoogleDriveService.CacheDownloadEstimate
+        let exitsSelectionModeOnConfirm: Bool
+    }
+
     @State private var selectedFilter: LibraryFilter = .all
     @State private var searchText = ""
     @State private var catalogSnapshot = LibraryCatalogSnapshot.empty
@@ -68,6 +74,7 @@ struct LibraryView: View {
     @State private var batchDownloadCompleted = 0
     @State private var batchDownloadTotal = 0
     @State private var batchDownloadTask: Task<Void, Never>?
+    @State private var pendingDownloadConfirmation: PendingDownloadConfirmation?
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var newlyAddedTrackIDs: Set<String> = []
@@ -148,7 +155,7 @@ struct LibraryView: View {
                     ToolbarItemGroup(placement: .topBarLeading) {
                         filterDropdownMenu
                         if catalogSnapshot.allTracksCount > 0 {
-                            shuffleToggleButton
+                            playbackModeButton
                         }
                     }
 
@@ -204,6 +211,27 @@ struct LibraryView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .alert(
+                "Cache Limit Will Be Reached",
+                isPresented: Binding(
+                    get: { pendingDownloadConfirmation != nil },
+                    set: { if !$0 { pendingDownloadConfirmation = nil } }
+                ),
+                presenting: pendingDownloadConfirmation
+            ) { pending in
+                Button("Download Anyway") {
+                    pendingDownloadConfirmation = nil
+                    if pending.exitsSelectionModeOnConfirm {
+                        exitDownloadSelectionMode()
+                    }
+                    startBatchDownload(pending.targets)
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingDownloadConfirmation = nil
+                }
+            } message: { pending in
+                Text(pending.estimate.warningMessage)
+            }
             .overlay(alignment: .top) {
                 if let toastMessage {
                     successToastBanner(message: toastMessage)
@@ -243,15 +271,12 @@ struct LibraryView: View {
             let isLocal = track.source == .localFile
             let isDrive = track.source == .googleDrive
             let isDriveOffline: Bool
-            let isManuallyDownloaded: Bool
 
             if isDrive {
                 driveCount += 1
                 let fileId = track.driveFileId
-                isManuallyDownloaded = track.localRelativePath != nil
-                    || (fileId.map { offlineIDs.contains($0) } ?? false)
-                isDriveOffline = isManuallyDownloaded
-                    || (fileId.map { cachedIDs.contains($0) } ?? false)
+                isDriveOffline = track.localRelativePath != nil
+                    || (fileId.map { offlineIDs.contains($0) || cachedIDs.contains($0) } ?? false)
                 if isDriveOffline {
                     driveOfflineCount += 1
                 }
@@ -259,7 +284,6 @@ struct LibraryView: View {
                 if isLocal {
                     localCount += 1
                 }
-                isManuallyDownloaded = false
                 isDriveOffline = false
             }
 
@@ -290,7 +314,7 @@ struct LibraryView: View {
             if track.duration > 0 {
                 totalDuration += track.duration
             }
-            if isDrive && !isManuallyDownloaded {
+            if isDrive && !isDriveOffline {
                 downloadable.append(track)
             }
         }
@@ -331,7 +355,7 @@ struct LibraryView: View {
         } label: {
             Image(systemName: selectedFilter == .all ? "line.3.horizontal.decrease" : selectedFilter.systemImage)
                 .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(selectedFilter == .all ? Color.primary : Color.accentColor)
+                .foregroundStyle(Color.primary)
                 .frame(width: 34, height: 34)
                 .contentShape(Rectangle())
         }
@@ -339,25 +363,24 @@ struct LibraryView: View {
         .accessibilityValue(selectedFilter.rawValue)
     }
 
-    private var shuffleToggleButton: some View {
-        let isShuffleOn = player.queue.isShuffleEnabled
+    private var playbackModeButton: some View {
+        let mode = player.queue.playbackMode
         return Button {
+            let generator = UIImpactFeedbackGenerator(style: .light)
+            generator.impactOccurred()
             withAnimation(.snappy) {
-                player.toggleShuffle()
+                player.cyclePlaybackMode()
             }
         } label: {
-            Image(systemName: "shuffle")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isShuffleOn ? Color.accentColor : Color.primary)
+            Image(systemName: mode.systemImage)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Color.primary)
+                .contentTransition(.symbolEffect(.replace))
                 .frame(width: 34, height: 34)
-                .background(
-                    Circle()
-                        .fill(isShuffleOn ? Color.accentColor.opacity(0.16) : Color.clear)
-                )
                 .contentShape(Rectangle())
         }
-        .accessibilityLabel("Shuffle")
-        .accessibilityValue(isShuffleOn ? "On" : "Off, List Order")
+        .accessibilityLabel(mode.accessibilityLabel)
+        .accessibilityHint("Tap to switch between List Order, Shuffle, and Single Song.")
     }
 
     private var downloadToolbarMenu: some View {
@@ -374,7 +397,7 @@ struct LibraryView: View {
                 Text("All Google Drive songs here are already downloaded")
             } else {
                 Button {
-                    startBatchDownload(downloadableDriveTracks)
+                    requestBatchDownload(downloadableDriveTracks, exitsSelectionModeOnConfirm: false)
                 } label: {
                     Label("Download All (\(downloadableDriveTracks.count))", systemImage: "arrow.down.circle")
                 }
@@ -551,9 +574,9 @@ struct LibraryView: View {
     @ViewBuilder
     private func libraryTrackRow(for track: Track) -> some View {
         let driveFileId = track.driveFileId
-        let isDownloadedOffline = track.localRelativePath != nil
-            || (driveFileId.map { driveService.isDownloadedOffline(fileId: $0) } ?? false)
-        let isDownloadableDrive = track.source == .googleDrive && !isDownloadedOffline
+        let isOfflineAvailable = track.localRelativePath != nil
+            || (driveFileId.map { driveService.isAvailableOffline(fileId: $0) } ?? false)
+        let isDownloadableDrive = track.source == .googleDrive && !isOfflineAvailable
         let isCached = driveFileId.map { driveService.isCached(fileId: $0) } ?? false
         let downloadProgress = driveFileId.flatMap { driveService.activeDownloads[$0] }
         let isSelectedForDownload = selectedDownloadTrackIDs.contains(track.id)
@@ -602,9 +625,12 @@ struct LibraryView: View {
 
     private var activeFilterBanner: some View {
         HStack(spacing: 8) {
-            Label(selectedFilter.rawValue, systemImage: selectedFilter.systemImage)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
+            HStack(spacing: 6) {
+                Image(systemName: selectedFilter.systemImage)
+                Text(selectedFilter.rawValue)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.primary)
 
             Spacer()
 
@@ -625,7 +651,7 @@ struct LibraryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var libraryStatsRow: some View {
@@ -648,8 +674,8 @@ struct LibraryView: View {
 
     private func successToastBanner(message: String) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+            Image(systemName: "checkmark.circle")
+                .foregroundStyle(.primary)
             Text(message)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.primary)
@@ -675,16 +701,16 @@ struct LibraryView: View {
             openDrivePicker(searchQuery: trimmedSearchQuery)
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: "externaldrive.fill.badge.icloud")
+                Image(systemName: "icloud")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(.primary)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Search \"\(trimmedSearchQuery)\" in Google Drive")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text("Copies keyword to paste in Google Drive's search bar")
+                    Text("Copies keyword for Drive search")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -728,19 +754,21 @@ struct LibraryView: View {
 
     private var downloadSelectionBanner: some View {
         HStack(spacing: 8) {
-            Label(
-                selectedDownloadableTracks.isEmpty
-                    ? "Select Google Drive songs to download"
-                    : "\(selectedDownloadableTracks.count) \(selectedDownloadableTracks.count == 1 ? "song" : "songs") selected",
-                systemImage: "arrow.down.circle"
-            )
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.down.circle")
+                Text(
+                    selectedDownloadableTracks.isEmpty
+                        ? "Select Google Drive songs to download"
+                        : "\(selectedDownloadableTracks.count) \(selectedDownloadableTracks.count == 1 ? "song" : "songs") selected"
+                )
+            }
             .font(.caption.weight(.semibold))
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(.primary)
             Spacer()
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - Actions & Notifications
@@ -854,7 +882,23 @@ struct LibraryView: View {
 
     private func startDownloadSelected() {
         let targets = selectedDownloadableTracks
-        exitDownloadSelectionMode()
+        requestBatchDownload(targets, exitsSelectionModeOnConfirm: true)
+    }
+
+    private func requestBatchDownload(_ targets: [Track], exitsSelectionModeOnConfirm: Bool) {
+        guard !targets.isEmpty, !isBatchDownloading else { return }
+        let estimate = driveService.estimateCacheImpact(for: targets)
+        if estimate.exceedsCacheLimit {
+            pendingDownloadConfirmation = PendingDownloadConfirmation(
+                targets: targets,
+                estimate: estimate,
+                exitsSelectionModeOnConfirm: exitsSelectionModeOnConfirm
+            )
+            return
+        }
+        if exitsSelectionModeOnConfirm {
+            exitDownloadSelectionMode()
+        }
         startBatchDownload(targets)
     }
 

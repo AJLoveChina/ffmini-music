@@ -8,7 +8,6 @@ struct SettingsView: View {
 
     @State private var usedCacheSize: Int64 = 0
     @State private var showClearCacheConfirmation = false
-    @State private var showSignOutConfirmation = false
 
     private var appVersionText: String {
         let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -79,30 +78,13 @@ struct SettingsView: View {
                 } header: {
                     Text("Storage")
                 } footer: {
-                    Text("Temporary cache and downloaded Drive tracks share this limit. When full, the oldest temporary cache is cleared first, followed by least-recently-played downloads.")
+                    Text("Cached and downloaded Google Drive tracks share this cache limit. When full, the least-recently-played tracks are cleared first.")
                 }
 
                 Section("About") {
                     LabeledContent("App", value: "FFMini Music")
                     LabeledContent("Version", value: appVersionText)
                     LabeledContent("Supported Audio", value: "MP3, M4A, AAC, FLAC, WAV, AIFF")
-                }
-
-                if googleAuth.isSignedIn {
-                    Section {
-                        Button(role: .destructive) {
-                            showSignOutConfirmation = true
-                        } label: {
-                            Text("Sign Out")
-                                .font(.body.weight(.medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .disabled(googleAuth.isBusy)
-                    } footer: {
-                        if let email = googleAuth.userEmail {
-                            Text("Signed in as \(email)")
-                        }
-                    }
                 }
             }
             .navigationTitle("Settings")
@@ -117,18 +99,7 @@ struct SettingsView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This clears temporary playback cache and downloaded Google Drive tracks. Your local files and Google Drive files are not affected.")
-            }
-            .alert(
-                "Sign Out of Google?",
-                isPresented: $showSignOutConfirmation
-            ) {
-                Button("Sign Out", role: .destructive) {
-                    googleAuth.signOut()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("You'll need to sign in again to stream or add songs from Google Drive. Your local files and Google Drive files won't be affected.")
+                Text("This clears all cached and downloaded Google Drive tracks. Your local files and Google Drive files are not affected.")
             }
             .withMiniPlayer()
         }
@@ -138,57 +109,48 @@ struct SettingsView: View {
     private var googleAccountSection: some View {
         Section {
             if googleAuth.isSignedIn {
-                HStack(spacing: 14) {
-                    GoogleAccountAvatarView(
-                        avatarURL: googleAuth.userAvatarURL,
-                        initials: accountInitials
-                    )
+                NavigationLink {
+                    GoogleAccountDetailView(initials: accountInitials)
+                } label: {
+                    HStack(spacing: 14) {
+                        GoogleAccountAvatarView(
+                            avatarURL: googleAuth.userAvatarURL,
+                            initials: accountInitials
+                        )
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(googleAuth.userName ?? "Google Account")
-                            .font(.headline)
-                            .lineLimit(1)
-
-                        if let email = googleAuth.userEmail {
-                            Text(email)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(googleAuth.userName ?? "Google Account")
+                                .font(.headline)
                                 .lineLimit(1)
+
+                            if let email = googleAuth.userEmail {
+                                Text(email)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            HStack(spacing: 5) {
+                                Image(systemName: googleAuth.hasDriveScope ? "checkmark.icloud" : "exclamationmark.icloud")
+                                Text(googleAuth.hasDriveScope ? "Google Drive connected" : "Google Drive not connected")
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
                         }
 
-                        if googleAuth.hasDriveScope {
-                            Label("Google Drive connected", systemImage: "checkmark.circle.fill")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.green)
-                                .padding(.top, 2)
-                        } else {
-                            Label("Google Drive not connected", systemImage: "exclamationmark.circle")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.orange)
-                                .padding(.top, 2)
-                        }
+                        Spacer(minLength: 0)
                     }
-
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 6)
-
-                if !googleAuth.hasDriveScope {
-                    Button {
-                        Task { _ = await googleAuth.requestDriveScopeIfNeeded() }
-                    } label: {
-                        Label("Connect Google Drive", systemImage: "externaldrive.fill.badge.icloud")
-                    }
-                    .disabled(googleAuth.isBusy)
+                    .padding(.vertical, 6)
                 }
             } else {
                 HStack(spacing: 14) {
                     ZStack {
                         Circle()
-                            .fill(Color.accentColor.opacity(0.12))
-                        Image(systemName: "externaldrive.fill.badge.icloud")
+                            .fill(Color(.secondarySystemBackground))
+                        Image(systemName: "icloud")
                             .font(.title3.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(.primary)
                     }
                     .frame(width: 52, height: 52)
                     .accessibilityHidden(true)
@@ -213,7 +175,7 @@ struct SettingsView: View {
                                 ProgressView()
                                     .controlSize(.small)
                             } else {
-                                Image(systemName: "person.badge.key.fill")
+                                Image(systemName: "person.badge.key")
                             }
                             Text("Sign in with Google")
                                 .font(.body.weight(.medium))
@@ -222,9 +184,12 @@ struct SettingsView: View {
                     }
                     .disabled(googleAuth.isBusy)
                 } else {
-                    Label("Google Drive is unavailable in this build", systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle")
+                        Text("Google Drive is unavailable in this build")
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 }
             }
         }
@@ -239,9 +204,95 @@ struct SettingsView: View {
     }
 }
 
+private struct GoogleAccountDetailView: View {
+    let initials: String
+
+    @Environment(GoogleAuthService.self) private var googleAuth
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var showSignOutConfirmation = false
+
+    var body: some View {
+        List {
+            Section {
+                VStack(spacing: 10) {
+                    GoogleAccountAvatarView(
+                        avatarURL: googleAuth.userAvatarURL,
+                        initials: initials,
+                        size: 76
+                    )
+
+                    VStack(spacing: 4) {
+                        Text(googleAuth.userName ?? "Google Account")
+                            .font(.title3.weight(.semibold))
+                            .multilineTextAlignment(.center)
+
+                        if let email = googleAuth.userEmail {
+                            Text(email)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+
+                    HStack(spacing: 5) {
+                        Image(systemName: googleAuth.hasDriveScope ? "checkmark.icloud" : "exclamationmark.icloud")
+                        Text(googleAuth.hasDriveScope ? "Google Drive connected" : "Google Drive not connected")
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            }
+
+            if !googleAuth.hasDriveScope {
+                Section {
+                    Button {
+                        Task { _ = await googleAuth.requestDriveScopeIfNeeded() }
+                    } label: {
+                        Label("Connect Google Drive", systemImage: "icloud")
+                    }
+                    .disabled(googleAuth.isBusy)
+                }
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    showSignOutConfirmation = true
+                } label: {
+                    Text("Sign Out")
+                        .font(.body.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(googleAuth.isBusy)
+            } footer: {
+                Text("Signing out won't affect your local files or files in Google Drive.")
+            }
+        }
+        .navigationTitle("Google Account")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert(
+            "Sign Out of Google?",
+            isPresented: $showSignOutConfirmation
+        ) {
+            Button("Sign Out", role: .destructive) {
+                googleAuth.signOut()
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You'll need to sign in again to stream or add songs from Google Drive. Your local files and Google Drive files won't be affected.")
+        }
+        .withMiniPlayer()
+    }
+}
+
 private struct GoogleAccountAvatarView: View {
     let avatarURL: URL?
     let initials: String
+    var size: CGFloat = 60
 
     private static let googleBlue = Color(red: 66 / 255, green: 133 / 255, blue: 244 / 255)
     private static let googleRed = Color(red: 234 / 255, green: 67 / 255, blue: 53 / 255)
@@ -249,6 +300,9 @@ private struct GoogleAccountAvatarView: View {
     private static let googleGreen = Color(red: 52 / 255, green: 168 / 255, blue: 83 / 255)
 
     var body: some View {
+        let ringSize = size - 2
+        let imageSize = size - 10
+
         ZStack {
             ZStack {
                 Circle()
@@ -265,7 +319,7 @@ private struct GoogleAccountAvatarView: View {
                     .stroke(Self.googleRed, style: StrokeStyle(lineWidth: 2.5, lineCap: .butt))
             }
             .rotationEffect(.degrees(-45))
-            .frame(width: 58, height: 58)
+            .frame(width: ringSize, height: ringSize)
 
             AsyncImage(url: avatarURL) { phase in
                 switch phase {
@@ -277,10 +331,10 @@ private struct GoogleAccountAvatarView: View {
                     fallbackAvatar
                 }
             }
-            .frame(width: 50, height: 50)
+            .frame(width: imageSize, height: imageSize)
             .clipShape(Circle())
         }
-        .frame(width: 60, height: 60)
+        .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
 
@@ -290,11 +344,11 @@ private struct GoogleAccountAvatarView: View {
                 .fill(Self.googleBlue.opacity(0.14))
             if !initials.isEmpty {
                 Text(initials)
-                    .font(.title3.weight(.semibold))
+                    .font((size >= 70 ? Font.title2 : Font.title3).weight(.semibold))
                     .foregroundStyle(Self.googleBlue)
             } else {
-                Image(systemName: "person.fill")
-                    .font(.title3)
+                Image(systemName: "person")
+                    .font(size >= 70 ? .title2 : .title3)
                     .foregroundStyle(Self.googleBlue)
             }
         }

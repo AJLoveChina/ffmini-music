@@ -323,6 +323,16 @@ final class AudioPlayerService {
         postSeekHoldDeadline = 0
     }
 
+    func cyclePlaybackMode() {
+        queue.cyclePlaybackMode()
+        persistPlaybackState(force: true)
+    }
+
+    func setPlaybackMode(_ mode: PlaybackMode) {
+        queue.playbackMode = mode
+        persistPlaybackState(force: true)
+    }
+
     func toggleShuffle() {
         queue.toggleShuffle()
         persistPlaybackState(force: true)

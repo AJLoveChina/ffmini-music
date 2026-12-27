@@ -1,5 +1,39 @@
 import Foundation
 
+enum PlaybackMode: String, CaseIterable, Codable, Sendable {
+    case list
+    case shuffle
+    case single
+
+    func next() -> PlaybackMode {
+        switch self {
+        case .list: return .shuffle
+        case .shuffle: return .single
+        case .single: return .list
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .list: return "List Order"
+        case .shuffle: return "Shuffle"
+        case .single: return "Single Song"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .list: return "repeat"
+        case .shuffle: return "shuffle"
+        case .single: return "repeat.1"
+        }
+    }
+
+    var accessibilityLabel: String {
+        "Playback Mode: \(displayName)"
+    }
+}
+
 enum RepeatMode: String, CaseIterable, Codable, Sendable {
     case off
     case all
@@ -63,7 +97,42 @@ struct PlaybackQueue: Sendable {
     private(set) var activeTracks: [Track] = []
     private(set) var currentIndex: Int?
     var isShuffleEnabled: Bool = false
-    var repeatMode: RepeatMode = .off
+    var repeatMode: RepeatMode = .all
+
+    var playbackMode: PlaybackMode {
+        get {
+            if isShuffleEnabled {
+                return .shuffle
+            }
+            if repeatMode == .one {
+                return .single
+            }
+            return .list
+        }
+        set {
+            switch newValue {
+            case .list:
+                repeatMode = .all
+                if isShuffleEnabled {
+                    toggleShuffle()
+                }
+            case .shuffle:
+                repeatMode = .all
+                if !isShuffleEnabled {
+                    toggleShuffle()
+                }
+            case .single:
+                repeatMode = .one
+                if isShuffleEnabled {
+                    toggleShuffle()
+                }
+            }
+        }
+    }
+
+    mutating func cyclePlaybackMode() {
+        playbackMode = playbackMode.next()
+    }
 
     var currentTrack: Track? {
         guard let currentIndex, activeTracks.indices.contains(currentIndex) else { return nil }

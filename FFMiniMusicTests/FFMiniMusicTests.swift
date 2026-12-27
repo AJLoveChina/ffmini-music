@@ -55,6 +55,7 @@ final class FFMiniMusicTests: XCTestCase {
         ]
 
         var queue = PlaybackQueue()
+        queue.repeatMode = .off
         queue.setQueue(tracks, startingAt: "t1")
         XCTAssertEqual(queue.currentTrack?.id, "t1")
 
@@ -68,6 +69,45 @@ final class FFMiniMusicTests: XCTestCase {
         queue.repeatMode = .one
         XCTAssertEqual(queue.advance(manual: false)?.id, "t1")
         XCTAssertEqual(queue.advance(manual: true)?.id, "t2")
+    }
+
+    func testPlaybackModeCyclesThroughListShuffleAndSingleWithDistinctIcons() {
+        let tracks = [
+            Track(id: "t1", title: "One", source: .localFile),
+            Track(id: "t2", title: "Two", source: .localFile),
+            Track(id: "t3", title: "Three", source: .localFile)
+        ]
+
+        var queue = PlaybackQueue()
+        queue.setQueue(tracks, startingAt: "t1")
+
+        // Default is list order with repeat icon.
+        XCTAssertEqual(queue.playbackMode, .list)
+        XCTAssertEqual(PlaybackMode.list.systemImage, "repeat")
+        XCTAssertFalse(queue.isShuffleEnabled)
+        XCTAssertEqual(queue.repeatMode, .all)
+
+        // Tap 1 -> Shuffle mode with shuffle icon.
+        queue.cyclePlaybackMode()
+        XCTAssertEqual(queue.playbackMode, .shuffle)
+        XCTAssertEqual(PlaybackMode.shuffle.systemImage, "shuffle")
+        XCTAssertTrue(queue.isShuffleEnabled)
+        XCTAssertEqual(queue.currentTrack?.id, "t1")
+
+        // Tap 2 -> Single Song mode with repeat.1 icon (auto-repeats current track, manual Next still advances).
+        queue.cyclePlaybackMode()
+        XCTAssertEqual(queue.playbackMode, .single)
+        XCTAssertEqual(PlaybackMode.single.systemImage, "repeat.1")
+        XCTAssertFalse(queue.isShuffleEnabled)
+        XCTAssertEqual(queue.repeatMode, .one)
+        XCTAssertEqual(queue.advance(manual: false)?.id, "t1")
+        XCTAssertEqual(queue.advance(manual: true)?.id, "t2")
+
+        // Tap 3 -> Back to List mode.
+        queue.cyclePlaybackMode()
+        XCTAssertEqual(queue.playbackMode, .list)
+        XCTAssertFalse(queue.isShuffleEnabled)
+        XCTAssertEqual(queue.repeatMode, .all)
     }
 
     func testPlaybackQueueShufflePreservesCurrentTrack() {
@@ -1269,7 +1309,7 @@ final class FFMiniMusicTests: XCTestCase {
     }
 
     @MainActor
-    func testSharedCacheLimitEvictsTempLRUFirstThenOfflineLRUAndProtectsActiveTrack() throws {
+    func testSharedCacheLimitEvictsUnifiedLRUAcrossCacheAndOfflineAndProtectsActiveTrack() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ffmini-cache-evict-\(UUID().uuidString)", isDirectory: true)
         let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
@@ -1307,8 +1347,8 @@ final class FFMiniMusicTests: XCTestCase {
             return url
         }
 
-        // Seed 2 temp cache files (100 B each) and 2 offline files (100 B each) = 400 B total.
-        // Also seed a duplicate temp copy of offline-new to verify deduplication.
+        // Seed 2 legacy cache files (100 B each) and 2 offline files (100 B each) = 400 B total.
+        // Also seed a duplicate legacy copy of offline-new to verify deduplication.
         let tempOld = try seedFile(cacheDir, id: "temp-old", bytes: 100, secondsAgo: 400)
         let tempNew = try seedFile(cacheDir, id: "temp-new", bytes: 100, secondsAgo: 100)
         let tempDup = try seedFile(cacheDir, id: "offline-new", bytes: 100, secondsAgo: 50)
@@ -1318,32 +1358,98 @@ final class FFMiniMusicTests: XCTestCase {
         library.registerOfflineDriveTrack(Track(id: "gdrive-offline-old", title: "Old Offline", source: .googleDrive, localRelativePath: "DriveOffline/offline-old.mp3", driveFileId: "offline-old"))
         library.registerOfflineDriveTrack(Track(id: "gdrive-offline-new", title: "New Offline", source: .googleDrive, localRelativePath: "DriveOffline/offline-new.mp3", driveFileId: "offline-new"))
 
-        // Limit = 250 B: deduplicates tempDup (500 -> 400 B), then evicts tempOld (400 -> 300 B) and tempNew (300 -> 200 B).
-        // Both offline tracks remain untouched.
+        // Limit = 250 B: deduplicates tempDup (500 -> 400 B), then runs unified LRU eviction
+        // across both directories: evicts tempOld (400s ago) and offlineOld (300s ago),
+        // keeping the two most recently used files (offlineNew at 200s and tempNew at 100s).
         service.maxCacheBytesOverrideForTesting = 250
         service.enforceCacheLimit()
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempDup.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempOld.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: tempNew.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: offlineOld.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: offlineOld.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: offlineNew.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempNew.path))
         XCTAssertEqual(service.totalCacheSizeBytes, 200)
+        XCTAssertFalse(library.tracks.contains(where: { $0.id == "gdrive-offline-old" }))
+        XCTAssertTrue(library.tracks.contains(where: { $0.id == "gdrive-offline-new" }))
 
-        // Lower limit to 100 B while protecting offline-old (simulating currently playing track):
-        // offline-new should be evicted instead, and removed from library offline tracks.
+        // Lower limit to 100 B while protecting offline-new (simulating currently playing track):
+        // temp-new should be evicted instead even though it is more recently modified.
         service.maxCacheBytesOverrideForTesting = 100
-        service.enforceCacheLimit(protectedFileIDs: ["offline-old"])
-        XCTAssertTrue(FileManager.default.fileExists(atPath: offlineOld.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: offlineNew.path))
+        service.enforceCacheLimit(protectedFileIDs: ["offline-new"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: offlineNew.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempNew.path))
         XCTAssertEqual(service.totalCacheSizeBytes, 100)
-        XCTAssertTrue(library.tracks.contains(where: { $0.id == "gdrive-offline-old" }))
-        XCTAssertFalse(library.tracks.contains(where: { $0.id == "gdrive-offline-new" }))
+        XCTAssertTrue(library.tracks.contains(where: { $0.id == "gdrive-offline-new" }))
 
-        // Clear all cache empties both temp and offline caches.
+        // Clear all cache empties both cache and offline directories.
         service.clearAllCache()
         XCTAssertEqual(service.totalCacheSizeBytes, 0)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: offlineOld.path))
-        XCTAssertFalse(library.tracks.contains(where: { $0.id == "gdrive-offline-old" }))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: offlineNew.path))
+        XCTAssertFalse(library.tracks.contains(where: { $0.id == "gdrive-offline-new" }))
+    }
+
+    @MainActor
+    func testEstimateCacheImpactWarnsWhenManualDownloadExceedsCacheLimit() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-cache-estimate-\(UUID().uuidString)", isDirectory: true)
+        let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
+        let offlineDir = tempDir.appendingPathComponent("DriveOffline", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: offlineDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "ffmini.test.cache.estimate.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let service = GoogleDriveService(
+            cacheDirectory: cacheDir,
+            documentsDirectory: tempDir,
+            userDefaults: defaults
+        )
+
+        // Seed 150 B already in offline cache with a 250 B max cache limit.
+        try Data(repeating: 0x11, count: 150).write(to: offlineDir.appendingPathComponent("existing-1.mp3"))
+        service.maxCacheBytesOverrideForTesting = 250
+        service.enforceCacheLimit()
+
+        let existingTrack = Track(id: "gdrive-existing-1", title: "Existing", source: .googleDrive, driveFileId: "existing-1", fileSize: 150)
+        let localTrack = Track(id: "local-1", title: "Local", source: .localFile, localRelativePath: "Local/a.mp3", fileSize: 500)
+        let smallTrack = Track(id: "gdrive-small", title: "Small", source: .googleDrive, driveFileId: "small", fileSize: 80)
+        let mediumTrack = Track(id: "gdrive-medium", title: "Medium", source: .googleDrive, driveFileId: "medium", fileSize: 50)
+        let hugeTrack = Track(id: "gdrive-huge", title: "Huge", source: .googleDrive, driveFileId: "huge", fileSize: 300)
+        let unknownSizeTrack = Track(id: "gdrive-unknown", title: "Unknown", source: .googleDrive, driveFileId: "unknown", fileSize: nil)
+
+        // Under limit: skips already-cached Drive track and local track (150 + 80 = 230 <= 250).
+        let underLimit = service.estimateCacheImpact(for: [existingTrack, localTrack, smallTrack])
+        XCTAssertEqual(underLimit.trackCount, 1)
+        XCTAssertEqual(underLimit.currentUsedBytes, 150)
+        XCTAssertEqual(underLimit.estimatedDownloadBytes, 80)
+        XCTAssertEqual(underLimit.projectedTotalBytes, 230)
+        XCTAssertFalse(underLimit.exceedsCacheLimit)
+        XCTAssertFalse(underLimit.batchAloneExceedsCacheLimit)
+
+        // Projected total exceeds limit: 150 + 80 + 50 = 280 > 250.
+        let projectedOver = service.estimateCacheImpact(for: [smallTrack, mediumTrack])
+        XCTAssertEqual(projectedOver.trackCount, 2)
+        XCTAssertEqual(projectedOver.projectedTotalBytes, 280)
+        XCTAssertTrue(projectedOver.exceedsCacheLimit)
+        XCTAssertFalse(projectedOver.batchAloneExceedsCacheLimit)
+        XCTAssertTrue(projectedOver.warningMessage.contains("Older cached tracks will be removed automatically"))
+
+        // Batch alone exceeds limit: 300 > 250.
+        let batchOver = service.estimateCacheImpact(for: [hugeTrack])
+        XCTAssertTrue(batchOver.exceedsCacheLimit)
+        XCTAssertTrue(batchOver.batchAloneExceedsCacheLimit)
+        XCTAssertTrue(batchOver.warningMessage.contains("Settings"))
+
+        // Already at full limit (250 / 250 B) with unknown file size still warns.
+        try Data(repeating: 0x22, count: 100).write(to: offlineDir.appendingPathComponent("existing-2.mp3"))
+        service.enforceCacheLimit()
+        let fullWithUnknown = service.estimateCacheImpact(for: [unknownSizeTrack])
+        XCTAssertEqual(fullWithUnknown.trackCount, 1)
+        XCTAssertEqual(fullWithUnknown.unknownSizeCount, 1)
+        XCTAssertTrue(fullWithUnknown.exceedsCacheLimit)
     }
 
     @MainActor
@@ -1404,13 +1510,14 @@ final class FFMiniMusicTests: XCTestCase {
 
         let downloadable = LibraryTrackCatalog.downloadableDriveTracks(
             from: all,
+            isCached: { cachedIDs.contains($0) },
             isDownloadedOffline: { offlineIDs.contains($0) }
         )
-        XCTAssertEqual(downloadable.map(\.id), ["gdrive-cloud-1", "gdrive-cached-1"])
+        XCTAssertEqual(downloadable.map(\.id), ["gdrive-cloud-1"])
 
         XCTAssertEqual(LibraryFilter.local.systemImage, "iphone")
         XCTAssertEqual(LibraryFilter.googleDrive.systemImage, "icloud")
-        XCTAssertEqual(LibraryFilter.driveOffline.systemImage, "checkmark.icloud.fill")
+        XCTAssertEqual(LibraryFilter.driveOffline.systemImage, "checkmark.icloud")
         XCTAssertEqual(TrackSource.localFile.systemImage, "iphone")
         XCTAssertEqual(TrackSource.googleDrive.systemImage, "icloud")
     }

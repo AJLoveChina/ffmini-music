@@ -61,13 +61,13 @@ struct DriveFolderPickerSheet: View {
                         if let query = initialSearchQuery,
                            hasCopiedSearchQuery,
                            !isSaving && !isLoadingSelection {
-                            Label("Copied \"\(query)\"", systemImage: "doc.on.clipboard.fill")
+                            Label("Copied \"\(query)\"", systemImage: "doc.on.clipboard")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
-                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                .background(Color(.secondarySystemBackground), in: Capsule())
                                 .padding(.horizontal, 24)
                         }
 
@@ -140,7 +140,7 @@ struct DriveFolderPickerSheet: View {
             return "Adding selected songs to your Library…"
         }
         if let query = initialSearchQuery {
-            return "Paste \"\(query)\" into Google Drive's search bar to find matching songs."
+            return "Paste \"\(query)\" in Drive search."
         }
         return "Choose the songs you want to add from Google Drive."
     }

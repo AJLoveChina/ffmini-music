@@ -79,15 +79,9 @@ struct NowPlayingView: View {
 
                         Spacer()
 
-                        Button {
-                            isShowingQueue = true
-                        } label: {
-                            Label("Up Next (\(player.queue.activeTracks.count))", systemImage: "list.bullet")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(minHeight: secondaryControlSize)
-                        }
-                        .buttonStyle(.plain)
+                        Text(player.queue.playbackMode.displayName)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 28)
 
@@ -117,17 +111,19 @@ struct NowPlayingView: View {
     }
 
     private var transportControlsSection: some View {
-        HStack(spacing: 16) {
+        let mode = player.queue.playbackMode
+        return HStack(spacing: 16) {
             Button {
-                player.toggleShuffle()
+                player.cyclePlaybackMode()
             } label: {
-                Image(systemName: "shuffle")
+                Image(systemName: mode.systemImage)
                     .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(player.queue.isShuffleEnabled ? Color.accentColor : .secondary)
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.symbolEffect(.replace))
                     .frame(width: secondaryControlSize, height: secondaryControlSize)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel("Shuffle")
+            .accessibilityLabel(mode.accessibilityLabel)
 
             Button {
                 player.previousTrack()
@@ -168,15 +164,15 @@ struct NowPlayingView: View {
             .accessibilityLabel("Next Track")
 
             Button {
-                player.cycleRepeatMode()
+                isShowingQueue = true
             } label: {
-                Image(systemName: player.queue.repeatMode.systemImage)
+                Image(systemName: "list.bullet")
                     .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(player.queue.repeatMode == .off ? .secondary : Color.accentColor)
+                    .foregroundStyle(.secondary)
                     .frame(width: secondaryControlSize, height: secondaryControlSize)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel(player.queue.repeatMode.accessibilityLabel)
+            .accessibilityLabel("Up Next (\(player.queue.activeTracks.count))")
         }
         .buttonStyle(.plain)
     }

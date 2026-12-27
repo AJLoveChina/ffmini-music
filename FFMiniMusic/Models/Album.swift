@@ -261,21 +261,20 @@ enum LibraryTrackCatalog {
         return isDownloadedOffline(fileId) || isCached(fileId)
     }
 
-    /// Returns Google Drive tracks that are not yet manually saved for offline playback.
+    /// Returns Google Drive tracks that are not yet cached or downloaded locally.
     /// Uses O(1) in-memory index checks (no disk I/O) for smooth large-list performance.
     static func downloadableDriveTracks(
         from tracks: [Track],
+        isCached: (String) -> Bool = { _ in false },
         isDownloadedOffline: (String) -> Bool = { _ in false }
     ) -> [Track] {
         tracks.filter { track in
             guard track.source == .googleDrive else { return false }
-            if track.localRelativePath != nil {
-                return false
-            }
-            if let fileId = track.driveFileId, isDownloadedOffline(fileId) {
-                return false
-            }
-            return true
+            return !isDriveTrackOffline(
+                track,
+                isCached: isCached,
+                isDownloadedOffline: isDownloadedOffline
+            )
         }
     }
 }

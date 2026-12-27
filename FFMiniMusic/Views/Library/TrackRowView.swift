@@ -110,9 +110,7 @@ struct TrackSourceIndicatorView: View {
     private var symbolName: String {
         switch source {
         case .googleDrive:
-            if isOfflineDownloaded {
-                return "checkmark.icloud.fill"
-            } else if isCached {
+            if isOfflineDownloaded || isCached {
                 return "checkmark.icloud"
             } else {
                 return "icloud"
@@ -125,14 +123,7 @@ struct TrackSourceIndicatorView: View {
     }
 
     private var symbolColor: Color {
-        switch source {
-        case .googleDrive:
-            return isOfflineDownloaded ? .green : .blue
-        case .localFile:
-            return .secondary
-        case .appleMusic:
-            return .pink
-        }
+        .secondary
     }
 
     private var accessibilityText: String {

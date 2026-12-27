@@ -14,7 +14,13 @@ struct DriveFolderView: View {
     @State private var searchText = ""
     @State private var searchResults: [DriveItem] = []
     @State private var isSearching = false
+    private struct PendingCacheWarning {
+        let item: DriveItem
+        let estimate: GoogleDriveService.CacheDownloadEstimate
+    }
+
     @State private var offlineNotice: String?
+    @State private var pendingCacheWarning: PendingCacheWarning?
 
     private var isShowingSearch: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -100,6 +106,24 @@ struct DriveFolderView: View {
         } message: {
             Text(offlineNotice ?? "")
         }
+        .alert(
+            "Cache Limit Will Be Reached",
+            isPresented: Binding(
+                get: { pendingCacheWarning != nil },
+                set: { if !$0 { pendingCacheWarning = nil } }
+            ),
+            presenting: pendingCacheWarning
+        ) { pending in
+            Button("Download Anyway") {
+                pendingCacheWarning = nil
+                Task { await downloadOffline(pending.item) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingCacheWarning = nil
+            }
+        } message: { pending in
+            Text(pending.estimate.warningMessage)
+        }
         .withMiniPlayer()
     }
 
@@ -175,7 +199,7 @@ struct DriveFolderView: View {
         let trackID = "gdrive-\(item.id)"
         let isCurrent = player.currentTrack?.id == trackID
         let downloadProgress = driveService.activeDownloads[item.id]
-        let isOffline = driveService.isDownloadedOffline(fileId: item.id)
+        let isOffline = driveService.isAvailableOffline(fileId: item.id)
         let isCached = driveService.isCached(fileId: item.id)
 
         HStack(spacing: 12) {
@@ -229,9 +253,9 @@ struct DriveFolderView: View {
                     Button {
                         driveService.removeOfflineCopy(fileId: item.id)
                     } label: {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 20, weight: .medium))
-                            .foregroundStyle(.green)
+                        Image(systemName: "checkmark.icloud")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(.secondary)
                             .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
                     }
@@ -239,7 +263,7 @@ struct DriveFolderView: View {
                     .accessibilityLabel("Remove offline download")
                 } else {
                     Button {
-                        Task { await downloadOffline(item) }
+                        requestDownloadOffline(item)
                     } label: {
                         Image(systemName: "arrow.down.circle")
                             .font(.system(size: 20, weight: .medium))
@@ -268,7 +292,7 @@ struct DriveFolderView: View {
                 }
             } else {
                 Button {
-                    Task { await downloadOffline(item) }
+                    requestDownloadOffline(item)
                 } label: {
                     Label("Download for Offline", systemImage: "arrow.down.circle")
                 }
@@ -282,6 +306,15 @@ struct DriveFolderView: View {
         }
         let targetTrack = item.toTrack(offlineRelativePath: driveService.offlineRelativePath(forFileID: item.id))
         player.play(track: targetTrack, in: tracks)
+    }
+
+    private func requestDownloadOffline(_ item: DriveItem) {
+        let estimate = driveService.estimateCacheImpact(for: [item])
+        if estimate.exceedsCacheLimit {
+            pendingCacheWarning = PendingCacheWarning(item: item, estimate: estimate)
+            return
+        }
+        Task { await downloadOffline(item) }
     }
 
     private func downloadOffline(_ item: DriveItem) async {
