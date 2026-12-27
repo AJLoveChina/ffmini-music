@@ -2,7 +2,6 @@ import SwiftUI
 
 enum AppTab: Hashable {
     case library
-    case albums
     case settings
 }
 
@@ -33,14 +32,6 @@ struct RootTabView: View {
                         .accessibilityLabel("Library")
                 }
                 .tag(AppTab.library)
-
-            AlbumsTabView()
-                .environment(\.isMiniPlayerHostActive, selectedTab == .albums)
-                .tabItem {
-                    Image(systemName: "square.stack")
-                        .accessibilityLabel("Albums")
-                }
-                .tag(AppTab.albums)
 
             SettingsView()
                 .environment(\.isMiniPlayerHostActive, selectedTab == .settings)

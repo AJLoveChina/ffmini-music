@@ -38,9 +38,6 @@ struct NowPlayingView: View {
 
                         Label(track.source.displayName, systemImage: track.source.systemImage)
                             .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color(.secondarySystemFill), in: Capsule())
                             .foregroundStyle(.secondary)
                             .padding(.top, 2)
                     }
@@ -79,10 +76,6 @@ struct NowPlayingView: View {
                     HStack(spacing: 12) {
                         AirPlayRoutePicker()
                             .frame(width: secondaryControlSize, height: secondaryControlSize)
-                            .background(
-                                Color(.secondarySystemFill),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            )
 
                         Spacer()
 
@@ -91,12 +84,8 @@ struct NowPlayingView: View {
                         } label: {
                             Label("Up Next (\(player.queue.activeTracks.count))", systemImage: "list.bullet")
                                 .font(.subheadline.weight(.semibold))
-                                .padding(.horizontal, 14)
+                                .foregroundStyle(.secondary)
                                 .frame(minHeight: secondaryControlSize)
-                                .background(
-                                    Color(.secondarySystemFill),
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                )
                         }
                         .buttonStyle(.plain)
                     }
@@ -112,11 +101,11 @@ struct NowPlayingView: View {
                     Button {
                         dismiss()
                     } label: {
-                        Image(systemName: "chevron.down.circle.fill")
-                            .font(.system(size: 24))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 36, height: 36)
-                            .contentShape(Circle())
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Dismiss Now Playing")
                 }
@@ -136,13 +125,7 @@ struct NowPlayingView: View {
                     .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(player.queue.isShuffleEnabled ? Color.accentColor : .secondary)
                     .frame(width: secondaryControlSize, height: secondaryControlSize)
-                    .background(
-                        player.queue.isShuffleEnabled
-                            ? Color.accentColor.opacity(0.14)
-                            : Color.clear,
-                        in: Circle()
-                    )
-                    .contentShape(Circle())
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Shuffle")
 
@@ -152,28 +135,25 @@ struct NowPlayingView: View {
                 Image(systemName: "backward.fill")
                     .font(.system(size: 26, weight: .semibold))
                     .frame(width: skipControlSize, height: skipControlSize)
-                    .contentShape(Circle())
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Previous Track")
 
             Button {
                 player.togglePlayPause()
             } label: {
-                ZStack {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: playControlSize, height: playControlSize)
-                        .shadow(color: Color.accentColor.opacity(0.28), radius: 12, y: 6)
+                Group {
                     if player.isLoading {
                         ProgressView()
-                            .tint(.white)
                     } else {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 28, weight: .bold))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 36, weight: .bold))
+                            .foregroundStyle(.primary)
                             .offset(x: player.isPlaying ? 0 : 2)
                     }
                 }
+                .frame(width: playControlSize, height: playControlSize)
+                .contentShape(Rectangle())
             }
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
 
@@ -183,7 +163,7 @@ struct NowPlayingView: View {
                 Image(systemName: "forward.fill")
                     .font(.system(size: 26, weight: .semibold))
                     .frame(width: skipControlSize, height: skipControlSize)
-                    .contentShape(Circle())
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Next Track")
 
@@ -194,13 +174,7 @@ struct NowPlayingView: View {
                     .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(player.queue.repeatMode == .off ? .secondary : Color.accentColor)
                     .frame(width: secondaryControlSize, height: secondaryControlSize)
-                    .background(
-                        player.queue.repeatMode != .off
-                            ? Color.accentColor.opacity(0.14)
-                            : Color.clear,
-                        in: Circle()
-                    )
-                    .contentShape(Circle())
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(player.queue.repeatMode.accessibilityLabel)
         }
@@ -291,7 +265,8 @@ private struct UpNextQueueSheet: View {
                             track: track,
                             isCurrentTrack: player.queue.currentIndex == index,
                             isPlaying: player.isPlaying,
-                            isLoading: player.isLoading && player.queue.currentIndex == index
+                            isLoading: player.isLoading && player.queue.currentIndex == index,
+                            showAlbumInSubtitle: false
                         )
                     }
                     .buttonStyle(.plain)

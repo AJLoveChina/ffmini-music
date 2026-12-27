@@ -1,5 +1,4 @@
 import Foundation
-import MediaPlayer
 import Observation
 import UIKit
 import UniformTypeIdentifiers
@@ -235,80 +234,6 @@ final class LocalMusicLibraryService {
         return summary
     }
 
-    // MARK: - Apple Music / Media Library Import
-
-    func requestAppleMusicAuthorization() async -> MPMediaLibraryAuthorizationStatus {
-        let current = MPMediaLibrary.authorizationStatus()
-        if current != .notDetermined {
-            return current
-        }
-        return await withCheckedContinuation { continuation in
-            MPMediaLibrary.requestAuthorization { status in
-                continuation.resume(returning: status)
-            }
-        }
-    }
-
-    func scanAppleMusicLibrary() async throws -> ImportSummary {
-        let authStatus = await requestAppleMusicAuthorization()
-        guard authStatus == .authorized else {
-            throw LibraryError.appleMusicPermissionDenied
-        }
-
-        let query = MPMediaQuery.songs()
-        let items = query.items ?? []
-        return await importAppleMusicItems(items)
-    }
-
-    func importAppleMusicItems(_ items: [MPMediaItem]) async -> ImportSummary {
-        isImporting = true
-        defer { isImporting = false }
-
-        var summary = ImportSummary()
-        let existingIDs = Set(tracks.map(\.id)).union(deletedTrackIDs)
-
-        for item in items {
-            let trackID = "apple-music-\(item.persistentID)"
-            if existingIDs.contains(trackID) {
-                summary.skippedDuplicateCount += 1
-                continue
-            }
-
-            guard !item.hasProtectedAsset, let assetURL = item.assetURL else {
-                summary.skippedUnsupportedCount += 1
-                continue
-            }
-
-            let artworkData = item.artwork?
-                .image(at: CGSize(width: 600, height: 600))?
-                .jpegData(compressionQuality: 0.85)
-            let artworkPath = saveArtworkIfPresent(artworkData, trackID: trackID)
-
-            let repairedFields = CJKTextDecoder.repairConsistentGroup([
-                item.title,
-                item.artist,
-                item.albumTitle
-            ])
-            let track = Track(
-                id: trackID,
-                title: repairedFields[0] ?? "Untitled Song",
-                artist: repairedFields[1] ?? "",
-                album: repairedFields[2] ?? "",
-                duration: item.playbackDuration,
-                source: .appleMusic,
-                assetURLString: assetURL.absoluteString,
-                artworkRelativePath: artworkPath
-            )
-
-            tracks.insert(track, at: 0)
-            summary.importedCount += 1
-        }
-
-        saveTracks()
-        lastImportMessage = summary.message
-        return summary
-    }
-
     // MARK: - Offline Google Drive & Updates
 
     func registerOfflineDriveTrack(_ track: Track) {
@@ -406,7 +331,8 @@ final class LocalMusicLibraryService {
     }
 
     /// Permanently removes a deleted track record and cleans up any local audio or artwork files on disk.
-    /// For Google Drive tracks, call this only after deleting from Google Drive succeeds.
+    /// For Google Drive tracks, call `GoogleDriveService.removeDriveFilesLocally(_:)` alongside this;
+    /// remote files in Google Drive are never modified or deleted.
     func permanentlyRemoveDeletedTrack(id: String) {
         guard let index = deletedTracks.firstIndex(where: { $0.id == id }) else { return }
         let entry = deletedTracks.remove(at: index)
@@ -465,17 +391,6 @@ final class LocalMusicLibraryService {
             return "Artwork/\(filename)"
         } catch {
             return nil
-        }
-    }
-
-    enum LibraryError: LocalizedError {
-        case appleMusicPermissionDenied
-
-        var errorDescription: String? {
-            switch self {
-            case .appleMusicPermissionDenied:
-                return "Apple Music library access is denied. Enable Media & Apple Music access in Settings to import songs."
-            }
         }
     }
 }

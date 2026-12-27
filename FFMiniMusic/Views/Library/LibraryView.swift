@@ -1,10 +1,8 @@
-import MediaPlayer
 import SwiftUI
 
 enum LibraryFilter: String, CaseIterable, Identifiable {
     case all = "All Music"
     case local = "Local Files"
-    case appleMusic = "Apple Music"
     case googleDrive = "Google Drive"
     case driveOffline = "Drive Offline"
 
@@ -14,9 +12,8 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return "music.note.list"
         case .local: return "folder.fill"
-        case .appleMusic: return "music.note"
         case .googleDrive: return "icloud"
-        case .driveOffline: return "arrow.down.circle.fill"
+        case .driveOffline: return "icloud.and.arrow.down"
         }
     }
 }
@@ -27,11 +24,9 @@ struct LibraryView: View {
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(AudioPlayerService.self) private var player
 
-    @State private var navigationPath = NavigationPath()
     @State private var selectedFilter: LibraryFilter = .all
     @State private var searchText = ""
     @State private var isShowingFileImporter = false
-    @State private var isShowingAppleMusicPicker = false
     @State private var isShowingDriveFolderPicker = false
     @State private var alertTitle = "Import Notice"
     @State private var alertMessage: String?
@@ -65,8 +60,6 @@ struct LibraryView: View {
             return allTracks
         case .local:
             return allTracks.filter { $0.source == .localFile }
-        case .appleMusic:
-            return allTracks.filter { $0.source == .appleMusic }
         case .googleDrive:
             return allTracks.filter { $0.source == .googleDrive }
         case .driveOffline:
@@ -75,7 +68,7 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $navigationPath) {
+        NavigationStack {
             Group {
                 if allTracks.isEmpty {
                     emptyStateView
@@ -84,15 +77,7 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("Library")
-            .navigationDestination(for: LibraryAlbumDestination.self) { destination in
-                switch destination {
-                case .localAlbum(let albumID):
-                    LocalAlbumDetailView(albumID: albumID)
-                case .driveAlbum(let albumID):
-                    DriveAlbumDetailView(albumID: albumID)
-                }
-            }
-            .searchable(text: $searchText, prompt: "Search songs, artists, albums")
+            .searchable(text: $searchText, prompt: "Search songs, artists")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     filterDropdownMenu
@@ -115,13 +100,6 @@ struct LibraryView: View {
                 case .failure(let error):
                     alertTitle = "Import Notice"
                     alertMessage = error.localizedDescription
-                }
-            }
-            .sheet(isPresented: $isShowingAppleMusicPicker) {
-                AppleMusicPickerView { items in
-                    Task {
-                        _ = await library.importAppleMusicItems(items)
-                    }
                 }
             }
             .sheet(isPresented: $isShowingDriveFolderPicker) {
@@ -157,16 +135,11 @@ struct LibraryView: View {
                 }
             }
         } label: {
-            Image(
-                systemName: selectedFilter == .all
-                    ? "line.3.horizontal.decrease.circle"
-                    : "line.3.horizontal.decrease.circle.fill"
-            )
-            .font(.system(size: 22, weight: .semibold))
-            .symbolRenderingMode(.hierarchical)
-            .foregroundStyle(selectedFilter == .all ? Color.primary : Color.accentColor)
-            .frame(width: 36, height: 36)
-            .contentShape(Circle())
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(selectedFilter == .all ? Color.primary : Color.accentColor)
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel("Filter Library")
         .accessibilityValue(selectedFilter.rawValue)
@@ -177,49 +150,34 @@ struct LibraryView: View {
             Button {
                 isShowingFileImporter = true
             } label: {
-                Label("Import from Files App", systemImage: "folder.badge.plus")
+                Label("Add from Local Files", systemImage: "folder.badge.plus")
             }
-
-            Button {
-                Task { await openAppleMusicPicker() }
-            } label: {
-                Label("Pick from Apple Music", systemImage: "music.note.list")
-            }
-
-            Button {
-                Task { await scanAppleMusicLibrary() }
-            } label: {
-                Label("Scan Apple Music Library", systemImage: "arrow.triangle.2.circlepath")
-            }
-
-            Divider()
 
             Button {
                 isShowingDriveFolderPicker = true
             } label: {
-                Label("Add Google Drive Album", systemImage: "externaldrive.fill.badge.icloud")
+                Label("Add from Google Drive", systemImage: "externaldrive.fill.badge.icloud")
             }
         } label: {
-            Image(systemName: "plus.circle.fill")
-                .font(.system(size: 22, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .frame(width: 36, height: 36)
-                .contentShape(Circle())
+            Image(systemName: "plus")
+                .font(.system(size: 20, weight: .semibold))
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
         }
-        .accessibilityLabel("Import Music")
+        .accessibilityLabel("Add Music")
     }
 
     private var emptyStateView: some View {
         ContentUnavailableView {
             Label("No Music Yet", systemImage: "music.note")
         } description: {
-            Text("Import audio files (MP3, M4A, FLAC, WAV) from the Files app, add songs from your Apple Music library, or pick music files from Google Drive.")
+            Text("Add audio files (MP3, M4A, FLAC, WAV) from your device or Google Drive.")
         } actions: {
             VStack(spacing: 12) {
                 Button {
                     isShowingFileImporter = true
                 } label: {
-                    Label("Import from Files App", systemImage: "folder.badge.plus")
+                    Label("Add from Local Files", systemImage: "folder.badge.plus")
                         .font(.body.weight(.semibold))
                         .frame(width: 240, height: 28)
                 }
@@ -230,18 +188,7 @@ struct LibraryView: View {
                 Button {
                     isShowingDriveFolderPicker = true
                 } label: {
-                    Label("Add Google Drive Album", systemImage: "externaldrive.fill.badge.icloud")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 240, height: 28)
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.roundedRectangle(radius: 12))
-                .controlSize(.large)
-
-                Button {
-                    Task { await openAppleMusicPicker() }
-                } label: {
-                    Label("Pick from Apple Music", systemImage: "music.note.list")
+                    Label("Add from Google Drive", systemImage: "externaldrive.fill.badge.icloud")
                         .font(.body.weight(.semibold))
                         .frame(width: 240, height: 28)
                 }
@@ -327,7 +274,6 @@ struct LibraryView: View {
         let isCloudOnlyDrive = track.source == .googleDrive && !track.hasLocalFileOnDisk
         let isCached = driveFileId.map { driveService.isCached(fileId: $0) } ?? false
         let downloadProgress = driveFileId.flatMap { driveService.activeDownloads[$0] }
-        let albumDestination = LibraryAlbumDestination.resolve(for: track, driveAlbums: driveService.driveAlbums)
 
         Button {
             player.play(track: track, in: filteredTracks)
@@ -337,11 +283,9 @@ struct LibraryView: View {
                 isCurrentTrack: player.currentTrack?.id == track.id,
                 isPlaying: player.isPlaying,
                 isLoading: player.isLoading && player.currentTrack?.id == track.id,
+                showAlbumInSubtitle: false,
                 isCached: isCached,
                 downloadProgress: downloadProgress,
-                onGoToAlbum: albumDestination.map { destination in
-                    { navigationPath.append(destination) }
-                },
                 onDownloadOffline: isCloudOnlyDrive ? {
                     Task { await downloadOffline(track) }
                 } : nil,
@@ -372,7 +316,7 @@ struct LibraryView: View {
                 Button {
                     Task { await downloadOffline(track) }
                 } label: {
-                    Label("Download", systemImage: "arrow.down.circle")
+                    Label("Download", systemImage: "arrow.down")
                 }
                 .tint(.blue)
             }
@@ -395,7 +339,7 @@ struct LibraryView: View {
                 HStack(spacing: 4) {
                     Text("Clear")
                         .font(.caption.weight(.medium))
-                    Image(systemName: "xmark.circle.fill")
+                    Image(systemName: "xmark")
                         .font(.caption)
                 }
                 .foregroundStyle(.secondary)
@@ -451,7 +395,7 @@ struct LibraryView: View {
 
     private func importBanner(message: String) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "checkmark.circle.fill")
+            Image(systemName: "checkmark")
                 .foregroundStyle(.green)
             Text(message)
                 .font(.footnote)
@@ -471,25 +415,6 @@ struct LibraryView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func openAppleMusicPicker() async {
-        let status = await library.requestAppleMusicAuthorization()
-        if status == .authorized {
-            isShowingAppleMusicPicker = true
-        } else {
-            alertTitle = "Import Notice"
-            alertMessage = LocalMusicLibraryService.LibraryError.appleMusicPermissionDenied.localizedDescription
-        }
-    }
-
-    private func scanAppleMusicLibrary() async {
-        do {
-            _ = try await library.scanAppleMusicLibrary()
-        } catch {
-            alertTitle = "Import Notice"
-            alertMessage = error.localizedDescription
-        }
     }
 
     private func moveTrackToDeleted(_ track: Track) {

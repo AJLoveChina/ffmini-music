@@ -1,17 +1,16 @@
 # FFMini Music (Native iOS)
 
-A 100% native SwiftUI iOS music player (iOS 17+) that plays music from your local phone storage, Apple Music library, and Google Drive — with **no backend server required**.
+A 100% native SwiftUI iOS music player (iOS 17+) that plays music from your local phone storage and Google Drive — with **no backend server required**.
 
 ## Features
 
 - **Local Phone Music**
   - Import audio files (**MP3, M4A, AAC, FLAC, WAV, AIFF, ALAC**) via the iOS Files app (`fileImporter`).
-  - Pick or scan non-DRM synced songs from your device's **Apple Music / Media Library** (`MPMediaPickerController` & `MPMediaQuery`).
   - Automatic metadata & embedded album artwork extraction (`AVAsset`).
 - **Google Drive Music (Client-Side OAuth, No Backend)**
   - Pure on-device Google Sign-In using `GoogleSignIn-iOS` (OAuth 2.0 + PKCE).
   - Minimal non-restricted `drive.file` scope + Google's first-party mobile OAuth Drive Picker (`accounts.google.com/o/oauth2/v2/auth` with `trigger_onepick=true` + PKCE launched directly in `ASWebAuthenticationSession`, avoiding third-party iframe cookie blocks on iOS Safari) — FFMini Music only accesses audio files you explicitly select.
-  - Supports streaming with **cache-on-play**, **Save for Offline** playback, and confirmed deletion from Google Drive via the **Deleted** album.
+  - Supports streaming with **cache-on-play**, **Save for Offline** playback, and a **Deleted** album (removing Drive tracks only removes them locally — your Google Drive files are never modified or deleted).
 - **Native iOS Playback**
   - Background audio (`AVAudioSession` `.playback` category + `UIBackgroundModes: audio`).
   - Lock Screen & Control Center metadata, artwork, and scrubbing (`MPNowPlayingInfoCenter` + `MPRemoteCommandCenter`).
@@ -25,8 +24,8 @@ A 100% native SwiftUI iOS music player (iOS 17+) that plays music from your loca
 Google Sign-In for iOS uses an **iOS OAuth 2.0 Client ID** with PKCE and a custom URL scheme redirect. You do **not** need a backend server or client secret.
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/) and create or select a project.
-2. Enable the **Google Drive API** and **Google Picker API**:
-   - Go to **APIs & Services → Library** → enable **Google Drive API** and **Google Picker API**.
+2. Enable the **Google Drive API**:
+   - Go to **APIs & Services → Library** → enable **Google Drive API**.
 3. Configure the **OAuth consent screen**:
    - Go to **APIs & Services → OAuth consent screen** (or **Google Auth Platform → Branding / Audience**).
    - Choose **External** (or Internal for Google Workspace).
@@ -36,7 +35,6 @@ Google Sign-In for iOS uses an **iOS OAuth 2.0 Client ID** with PKCE and a custo
    - Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID**.
    - Set **Application type** to **iOS** and **Bundle ID** to `com.ffmini.music`.
    - Copy the generated **Client ID** (`1234567890-abcdefg.apps.googleusercontent.com`) and **Reversed Client ID** (`com.googleusercontent.apps.1234567890-abcdefg`).
-   - *(Optional, legacy web picker only)* You do **not** need a Google Picker API key for the iOS first-party OAuth Picker (`trigger_onepick=true`).
 5. Paste the values into `FFMiniMusic/Config/Secrets.xcconfig`:
    ```xcconfig
    GOOGLE_CLIENT_ID = 1234567890-abcdefg.apps.googleusercontent.com
@@ -44,7 +42,7 @@ Google Sign-In for iOS uses an **iOS OAuth 2.0 Client ID** with PKCE and a custo
    ```
    `Info.plist` automatically reads `$(GOOGLE_CLIENT_ID)` and `$(GOOGLE_REVERSED_CLIENT_ID)`.
 
-> **Note:** Until you add your Google Client ID, Local Files and Apple Music work immediately, and the Google Drive tab displays a setup reminder instead of crashing.
+> **Note:** Until you add your Google Client ID, Local Files work immediately.
 
 ---
 
@@ -59,9 +57,6 @@ Google Sign-In for iOS uses an **iOS OAuth 2.0 Client ID** with PKCE and a custo
 3. Wait for Swift Package Manager to resolve `GoogleSignIn-iOS` and `google-api-objectivec-client-for-rest`.
 4. Select your **Development Team** under **Signing & Capabilities** (if running on a physical iPhone).
 5. Press **⌘R** to build and run on an iOS 17+ simulator or device.
-
-### Notes on Apple Music Library
-- iOS allows third-party `AVPlayer` playback for local/synced non-DRM songs (`MPMediaItem.assetURL != nil && !hasProtectedAsset`). DRM-protected Apple Music streaming items are skipped automatically with a notice.
 
 ---
 
@@ -83,7 +78,6 @@ This project is preconfigured for Xcode Cloud with:
    - Keep **Manual Start - Branch** (`main`) for on-demand builds.
 5. In the workflow's **Environment → Environment Variables**, add:
    - `GOOGLE_CLIENT_ID` = `<YOUR_IOS_CLIENT_ID>.apps.googleusercontent.com` *(optional: mark as Secret)*
-   - `GOOGLE_PICKER_API_KEY` = `<YOUR_GOOGLE_PICKER_API_KEY>` *(optional: mark as Secret)*
    - *(Optional)* `GOOGLE_REVERSED_CLIENT_ID` = `com.googleusercontent.apps.<YOUR_IOS_CLIENT_ID>` *(auto-derived by `ci_post_clone.sh` if omitted)*
 6. Save the workflow. To trigger a release build anytime, push a tag starting with `ios-`:
    ```bash

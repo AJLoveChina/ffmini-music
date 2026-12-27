@@ -157,14 +157,13 @@ struct TrackRowView: View {
     var showAlbumInSubtitle: Bool = true
     var isCached: Bool = false
     var downloadProgress: Double? = nil
-    var onGoToAlbum: (() -> Void)? = nil
     var onDownloadOffline: (() -> Void)? = nil
     var onRemoveOffline: (() -> Void)? = nil
     var deleteLabel: String = "Delete"
     var onDelete: (() -> Void)? = nil
 
     private var hasMoreMenu: Bool {
-        onGoToAlbum != nil || onDownloadOffline != nil || onRemoveOffline != nil || onDelete != nil
+        onDownloadOffline != nil || onRemoveOffline != nil || onDelete != nil
     }
 
     var body: some View {
@@ -224,18 +223,11 @@ struct TrackRowView: View {
                         .frame(width: 24, height: 24)
                 } else if hasMoreMenu {
                     Menu {
-                        if let onGoToAlbum {
-                            Button {
-                                onGoToAlbum()
-                            } label: {
-                                Label("Go to Album", systemImage: "square.stack")
-                            }
-                        }
                         if let onDownloadOffline {
                             Button {
                                 onDownloadOffline()
                             } label: {
-                                Label("Download for Offline", systemImage: "arrow.down.circle")
+                                Label("Download for Offline", systemImage: "arrow.down")
                             }
                         }
                         if let onRemoveOffline {
@@ -246,7 +238,7 @@ struct TrackRowView: View {
                             }
                         }
                         if let onDelete {
-                            if onGoToAlbum != nil || onDownloadOffline != nil || onRemoveOffline != nil {
+                            if onDownloadOffline != nil || onRemoveOffline != nil {
                                 Divider()
                             }
                             Button(role: .destructive) {

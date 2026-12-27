@@ -65,7 +65,7 @@ final class GoogleAuthService {
     func signIn() async {
         guard !isBusy else { return }
         guard isConfigured else {
-            errorMessage = "Google OAuth Client ID or URL scheme is not configured properly. Check GOOGLE_CLIENT_ID and CFBundleURLSchemes."
+            errorMessage = "Google Drive sign-in is unavailable in this build."
             return
         }
         guard let presentingVC = Self.topViewController() else {
@@ -101,7 +101,7 @@ final class GoogleAuthService {
     func requestDriveScopeIfNeeded() async -> Bool {
         guard !isBusy else { return hasDriveScope }
         guard isConfigured else {
-            errorMessage = "Google OAuth Client ID or URL scheme is not configured properly."
+            errorMessage = "Google Drive sign-in is unavailable in this build."
             return false
         }
         if hasDriveScope {

@@ -20,7 +20,6 @@
 		100000110000000000000001 /* GoogleDriveService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000110000000000000001 /* GoogleDriveService.swift */; };
 		100000120000000000000001 /* RootTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000120000000000000001 /* RootTabView.swift */; };
 		100000130000000000000001 /* TrackRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000130000000000000001 /* TrackRowView.swift */; };
-		100000140000000000000001 /* AppleMusicPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000140000000000000001 /* AppleMusicPickerView.swift */; };
 		100000150000000000000001 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000150000000000000001 /* LibraryView.swift */; };
 		100000160000000000000001 /* GoogleSignInPromptView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000160000000000000001 /* GoogleSignInPromptView.swift */; };
 		100000170000000000000001 /* DriveFolderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000170000000000000001 /* DriveFolderView.swift */; };
@@ -33,9 +32,6 @@
 		100000240000000000000001 /* GoogleAPIClientForREST_Drive in Frameworks */ = {isa = PBXBuildFile; productRef = 800000020000000000000001 /* GoogleAPIClientForREST_Drive */; };
 		100000250000000000000001 /* FFMiniMusicTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000250000000000000001 /* FFMiniMusicTests.swift */; };
 		100000260000000000000001 /* Album.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000270000000000000001 /* Album.swift */; };
-		100000270000000000000001 /* AlbumsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000280000000000000001 /* AlbumsTabView.swift */; };
-		100000280000000000000001 /* LocalAlbumDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000290000000000000001 /* LocalAlbumDetailView.swift */; };
-		100000290000000000000001 /* DriveAlbumDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000300000000000000001 /* DriveAlbumDetailView.swift */; };
 		100000300000000000000001 /* DriveFolderPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000310000000000000001 /* DriveFolderPickerView.swift */; };
 		100000310000000000000001 /* DeletedAlbumDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000320000000000000001 /* DeletedAlbumDetailView.swift */; };
 /* End PBXBuildFile section */
@@ -64,7 +60,6 @@
 		200000110000000000000001 /* GoogleDriveService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleDriveService.swift; sourceTree = "<group>"; };
 		200000120000000000000001 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootTabView.swift; sourceTree = "<group>"; };
 		200000130000000000000001 /* TrackRowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackRowView.swift; sourceTree = "<group>"; };
-		200000140000000000000001 /* AppleMusicPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleMusicPickerView.swift; sourceTree = "<group>"; };
 		200000150000000000000001 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
 		200000160000000000000001 /* GoogleSignInPromptView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleSignInPromptView.swift; sourceTree = "<group>"; };
 		200000170000000000000001 /* DriveFolderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFolderView.swift; sourceTree = "<group>"; };
@@ -78,9 +73,6 @@
 		200000250000000000000001 /* FFMiniMusicTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FFMiniMusicTests.swift; sourceTree = "<group>"; };
 		200000260000000000000001 /* Secrets.xcconfig.template */ = {isa = PBXFileReference; lastKnownFileType = text; path = Secrets.xcconfig.template; sourceTree = "<group>"; };
 		200000270000000000000001 /* Album.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Album.swift; sourceTree = "<group>"; };
-		200000280000000000000001 /* AlbumsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumsTabView.swift; sourceTree = "<group>"; };
-		200000290000000000000001 /* LocalAlbumDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAlbumDetailView.swift; sourceTree = "<group>"; };
-		200000300000000000000001 /* DriveAlbumDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveAlbumDetailView.swift; sourceTree = "<group>"; };
 		200000310000000000000001 /* DriveFolderPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFolderPickerView.swift; sourceTree = "<group>"; };
 		200000320000000000000001 /* DeletedAlbumDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeletedAlbumDetailView.swift; sourceTree = "<group>"; };
 		200000900000000000000001 /* FFMiniMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FFMiniMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -178,9 +170,6 @@
 		350000140000000000000001 /* Albums */ = {
 			isa = PBXGroup;
 			children = (
-				200000280000000000000001 /* AlbumsTabView.swift */,
-				200000290000000000000001 /* LocalAlbumDetailView.swift */,
-				200000300000000000000001 /* DriveAlbumDetailView.swift */,
 				200000310000000000000001 /* DriveFolderPickerView.swift */,
 				200000320000000000000001 /* DeletedAlbumDetailView.swift */,
 			);
@@ -191,7 +180,6 @@
 			isa = PBXGroup;
 			children = (
 				200000130000000000000001 /* TrackRowView.swift */,
-				200000140000000000000001 /* AppleMusicPickerView.swift */,
 				200000150000000000000001 /* LibraryView.swift */,
 			);
 			path = Library;
@@ -379,7 +367,6 @@
 				100000110000000000000001 /* GoogleDriveService.swift in Sources */,
 				100000120000000000000001 /* RootTabView.swift in Sources */,
 				100000130000000000000001 /* TrackRowView.swift in Sources */,
-				100000140000000000000001 /* AppleMusicPickerView.swift in Sources */,
 				100000150000000000000001 /* LibraryView.swift in Sources */,
 				100000160000000000000001 /* GoogleSignInPromptView.swift in Sources */,
 				100000170000000000000001 /* DriveFolderView.swift in Sources */,
@@ -388,9 +375,6 @@
 				100000200000000000000001 /* NowPlayingView.swift in Sources */,
 				100000210000000000000001 /* SettingsView.swift in Sources */,
 				100000260000000000000001 /* Album.swift in Sources */,
-				100000270000000000000001 /* AlbumsTabView.swift in Sources */,
-				100000280000000000000001 /* LocalAlbumDetailView.swift in Sources */,
-				100000290000000000000001 /* DriveAlbumDetailView.swift in Sources */,
 				100000300000000000000001 /* DriveFolderPickerView.swift in Sources */,
 				100000310000000000000001 /* DeletedAlbumDetailView.swift in Sources */,
 			);

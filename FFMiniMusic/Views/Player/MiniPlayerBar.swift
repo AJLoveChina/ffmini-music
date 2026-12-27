@@ -186,7 +186,7 @@ struct MiniPlayerBar: View {
             }
             return "Loading audio…"
         }
-        if let subtitle = track.listSubtitle(includeAlbum: true) {
+        if let subtitle = track.listSubtitle(includeAlbum: false) {
             return subtitle
         }
         return track.displayArtist

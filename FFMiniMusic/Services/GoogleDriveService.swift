@@ -196,33 +196,37 @@ private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, 
     }
 }
 
-enum DriveDeletionMode: Sendable {
-    /// Moves the file into Google Drive's Trash (recoverable in Google Drive for 30 days).
-    case moveToTrash
-    /// Permanently deletes the file from Google Drive immediately (cannot be undone).
-    case permanent
-}
-
-struct DriveBatchDeleteResult: Sendable {
-    var deletedFileIDs: Set<String> = []
-    var failures: [(fileId: String, message: String)] = []
-}
-
 @MainActor
 @Observable
 final class GoogleDriveService: DriveAudioResolving {
     private static let driveFilesEndpoint = "https://www.googleapis.com/drive/v3/files"
+    static let defaultMaxCacheSizeMB = 500
+    static let cacheSizeOptionsMB: [Int] = [100, 250, 500, 1000, 2000, 5000]
+    static let maxCacheSizeMBDefaultsKey = "ffmini.drive.maxCacheSizeMB"
 
     private(set) var activeDownloads: [String: Double] = [:]
     private(set) var offlineFileIDs: Set<String> = []
     private(set) var cachedFileIDs: Set<String> = []
     private(set) var driveAlbums: [DriveAlbum] = []
     private(set) var refreshingAlbumIDs: Set<String> = []
+    private(set) var maxCacheSizeMB: Int
+
+    /// Optional byte-level override for unit tests so eviction can be tested with tiny files.
+    var maxCacheBytesOverrideForTesting: Int64?
+
+    var maxCacheSizeBytes: Int64 {
+        maxCacheBytesOverrideForTesting ?? Int64(maxCacheSizeMB) * 1_000_000
+    }
+
+    var totalCacheSizeBytes: Int64 {
+        cacheSizeBytes() + offlineSizeBytes()
+    }
 
     private var activeDownloadTokens: [String: UUID] = [:]
     private var currentUser: GIDGoogleUser?
     private let accessTokenProvider: (@MainActor () async throws -> String)?
     private let session: URLSession
+    private let userDefaults: UserDefaults
     private let fileManager = FileManager.default
     private let cacheDirectory: URL
     private let offlineDirectory: URL
@@ -239,6 +243,7 @@ final class GoogleDriveService: DriveAudioResolving {
         documentsDirectory: URL = Track.documentsDirectory,
         libraryService: LocalMusicLibraryService? = nil,
         session: URLSession = .shared,
+        userDefaults: UserDefaults = .standard,
         accessTokenProvider: (@MainActor () async throws -> String)? = nil
     ) {
         let defaultCacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -247,7 +252,11 @@ final class GoogleDriveService: DriveAudioResolving {
         self.offlineDirectory = documentsDirectory.appendingPathComponent("DriveOffline", isDirectory: true)
         self.libraryService = libraryService
         self.session = session
+        self.userDefaults = userDefaults
         self.accessTokenProvider = accessTokenProvider
+
+        let storedMB = userDefaults.integer(forKey: Self.maxCacheSizeMBDefaultsKey)
+        self.maxCacheSizeMB = storedMB >= 50 ? storedMB : Self.defaultMaxCacheSizeMB
 
         ensureDirectoriesExist()
         refreshStorageIndexes()
@@ -358,11 +367,6 @@ final class GoogleDriveService: DriveAudioResolving {
             }
         }
         return nil
-    }
-
-    /// Refreshes the user's OAuth token for passing into Google Picker (`drive.file` scope).
-    func validAccessTokenForPicker() async throws -> String {
-        try await validAccessToken()
     }
 
     /// Best-effort folder name lookup (only succeeds if the folder itself is accessible under `drive.file`).
@@ -519,6 +523,26 @@ final class GoogleDriveService: DriveAudioResolving {
 
     static let googleOAuthAuthorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
     static let googleOAuthTokenEndpoint = "https://oauth2.googleapis.com/token"
+    static let pickerAllowedMimeTypes: [String] = [
+        DriveItem.folderMimeType,
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/mp4",
+        "audio/m4a",
+        "audio/x-m4a",
+        "audio/aac",
+        "audio/x-aac",
+        "audio/flac",
+        "audio/x-flac",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/aiff",
+        "audio/x-aiff",
+        "audio/alac",
+        "audio/ogg",
+        "audio/x-caf"
+    ]
 
     struct PKCEPair: Equatable, Sendable {
         let verifier: String
@@ -575,7 +599,8 @@ final class GoogleDriveService: DriveAudioResolving {
         reversedClientID: String,
         state: String,
         codeChallenge: String,
-        loginHint: String? = nil
+        loginHint: String? = nil,
+        mimeTypes: [String] = pickerAllowedMimeTypes
     ) -> URL? {
         let trimmedClientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let redirectURI = mobileOAuthPickerRedirectURI(forReversedClientID: reversedClientID)
@@ -601,6 +626,13 @@ final class GoogleDriveService: DriveAudioResolving {
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "state", value: trimmedState)
         ]
+
+        let cleanedMimeTypes = mimeTypes
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !cleanedMimeTypes.isEmpty {
+            queryItems.append(URLQueryItem(name: "mimetypes", value: cleanedMimeTypes.joined(separator: ",")))
+        }
 
         if let hint = loginHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
             queryItems.append(URLQueryItem(name: "login_hint", value: hint))
@@ -629,7 +661,7 @@ final class GoogleDriveService: DriveAudioResolving {
 
         let returnedState = params["state"] ?? ""
         guard !expectedState.isEmpty, returnedState == expectedState else {
-            return .error("Google Picker session verification failed. Please try again.")
+            return .error("Could not verify your Google Drive session. Please try again.")
         }
 
         if let error = params["error"]?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
@@ -637,11 +669,11 @@ final class GoogleDriveService: DriveAudioResolving {
                 return .cancelled
             }
             let detail = params["error_description"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .error((detail?.isEmpty == false) ? detail! : "Google Picker returned an error (\(error)).")
+            return .error((detail?.isEmpty == false) ? detail! : "Google Drive couldn't complete your request. Please try again.")
         }
 
         guard let code = params["code"]?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty else {
-            return .error("Google did not return an authorization code. Please try again.")
+            return .error("Google Drive didn't finish connecting. Please try again.")
         }
 
         var fileIDs: [String] = []
@@ -754,17 +786,6 @@ final class GoogleDriveService: DriveAudioResolving {
         )
     }
 
-    private static func encodeBase64URL(_ data: Data) -> String {
-        data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
-
-    // MARK: - Hosted Google Picker URL & Callback Helpers (Legacy Web Fallback)
-
-    static let hostedPickerBaseURL = URL(string: "https://music.ffmini.com/picker/")!
-
     private static let rfc3986Unreserved = CharacterSet.alphanumerics
         .union(CharacterSet(charactersIn: "-._~"))
 
@@ -774,166 +795,11 @@ final class GoogleDriveService: DriveAudioResolving {
         let firstParentID: String?
     }
 
-    enum HostedPickerCallbackResult: Equatable, Sendable {
-        case picked(PickedDocumentsResult)
-        case cancelled
-        case error(String)
-    }
-
-    static func parsePickedDocuments(_ rawDocuments: [[String: Any]]) -> PickedDocumentsResult {
-        var audioItems: [DriveItem] = []
-        var skippedCount = 0
-        var firstParentID: String?
-        var seenIDs = Set<String>()
-
-        for doc in rawDocuments {
-            guard let id = doc["id"] as? String, !id.isEmpty,
-                  let name = doc["name"] as? String, !name.isEmpty else {
-                continue
-            }
-            guard seenIDs.insert(id).inserted else { continue }
-
-            let mimeType = (doc["mimeType"] as? String) ?? "application/octet-stream"
-            let size: Int64?
-            if let num = doc["sizeBytes"] as? NSNumber, num.int64Value > 0 {
-                size = num.int64Value
-            } else if let intVal = doc["sizeBytes"] as? Int64, intVal > 0 {
-                size = intVal
-            } else if let strVal = doc["sizeBytes"] as? String, let parsed = Int64(strVal), parsed > 0 {
-                size = parsed
-            } else {
-                size = nil
-            }
-
-            let modifiedTime: Date?
-            if let millis = doc["lastEditedUtc"] as? NSNumber, millis.doubleValue > 0 {
-                modifiedTime = Date(timeIntervalSince1970: millis.doubleValue / 1000.0)
-            } else if let millis = doc["lastEditedUtc"] as? Double, millis > 0 {
-                modifiedTime = Date(timeIntervalSince1970: millis / 1000.0)
-            } else {
-                modifiedTime = nil
-            }
-
-            if firstParentID == nil,
-               let parent = doc["parentId"] as? String,
-               !parent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                firstParentID = parent
-            }
-
-            let ext = (name as NSString).pathExtension
-            let item = DriveItem(
-                id: id,
-                name: name,
-                mimeType: mimeType,
-                size: size,
-                modifiedTime: modifiedTime,
-                fileExtension: ext.isEmpty ? nil : ext.lowercased()
-            )
-            if item.isAudio {
-                audioItems.append(item)
-            } else {
-                skippedCount += 1
-            }
-        }
-
-        return PickedDocumentsResult(
-            audioItems: audioItems,
-            skippedNonAudioCount: skippedCount,
-            firstParentID: firstParentID
-        )
-    }
-
-    /// Builds the `https://music.ffmini.com/picker/#...` URL launched inside `ASWebAuthenticationSession`.
-    /// All sensitive parameters (OAuth token, API key) are placed strictly in the URL fragment (`#`)
-    /// so they are never sent over HTTP to any server.
-    static func buildHostedPickerURL(
-        apiKey: String,
-        appId: String,
-        oauthToken: String,
-        callbackScheme: String,
-        state: String,
-        baseURL: URL = hostedPickerBaseURL
-    ) -> URL? {
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedToken = oauthToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedScheme = callbackScheme.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedState = state.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty, !trimmedToken.isEmpty, !trimmedScheme.isEmpty, !trimmedState.isEmpty,
-              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            return nil
-        }
-
-        var pairs: [(String, String)] = [
-            ("apiKey", trimmedKey),
-            ("oauthToken", trimmedToken),
-            ("callbackScheme", trimmedScheme),
-            ("state", trimmedState)
-        ]
-        let trimmedAppID = appId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedAppID.isEmpty {
-            pairs.append(("appId", trimmedAppID))
-        }
-
-        let encodedFragment = pairs.map { key, value in
-            let k = key.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? key
-            let v = value.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? value
-            return "\(k)=\(v)"
-        }.joined(separator: "&")
-
-        components.query = nil
-        components.percentEncodedFragment = encodedFragment
-        return components.url
-    }
-
-    static func parseHostedPickerCallbackURL(
-        _ url: URL,
-        expectedState: String
-    ) -> HostedPickerCallbackResult {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return .error("Received an invalid callback URL from Google Picker.")
-        }
-
-        let queryItems = components.queryItems ?? []
-        let params = Dictionary(
-            queryItems.compactMap { item -> (String, String)? in
-                guard let value = item.value else { return nil }
-                return (item.name, value)
-            },
-            uniquingKeysWith: { _, latest in latest }
-        )
-
-        let returnedState = params["state"] ?? ""
-        guard !expectedState.isEmpty, returnedState == expectedState else {
-            return .error("Google Picker session verification failed. Please try again.")
-        }
-
-        switch params["action"] {
-        case "cancel":
-            return .cancelled
-        case "error":
-            let message = params["message"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .error((message?.isEmpty == false) ? message! : "Failed to open Google Picker.")
-        case "picked":
-            guard let encodedDocs = params["docs"], !encodedDocs.isEmpty,
-                  let decodedData = decodeBase64URL(encodedDocs),
-                  let rawDocs = (try? JSONSerialization.jsonObject(with: decodedData)) as? [[String: Any]] else {
-                return .error("Could not decode the files selected in Google Picker.")
-            }
-            return .picked(parsePickedDocuments(rawDocs))
-        default:
-            return .error("Received an unexpected response from Google Picker.")
-        }
-    }
-
-    private static func decodeBase64URL(_ encoded: String) -> Data? {
-        var base64 = encoded
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = base64.count % 4
-        if remainder > 0 {
-            base64.append(String(repeating: "=", count: 4 - remainder))
-        }
-        return Data(base64Encoded: base64)
+    private static func encodeBase64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 
     // MARK: - Browse & Search (Google Drive REST API v3 via URLSession)
@@ -1071,17 +937,20 @@ final class GoogleDriveService: DriveAudioResolving {
         }
 
         if let offlineURL = existingFileURL(forFileID: fileId, in: offlineDirectory) {
+            touchFile(offlineURL)
             return offlineURL
         }
 
         if let cachedURL = existingFileURL(forFileID: fileId, in: cacheDirectory) {
+            touchFile(cachedURL)
             return cachedURL
         }
 
         let ext = track.fileExtension ?? "mp3"
         let destination = cacheDirectory.appendingPathComponent("\(fileId).\(ext)")
         try await downloadMedia(fileId: fileId, expectedSize: track.fileSize, to: destination, progress: progress)
-        refreshStorageIndexes()
+        touchFile(destination)
+        enforceCacheLimit(protectedFileIDs: [fileId])
         return destination
     }
 
@@ -1096,13 +965,20 @@ final class GoogleDriveService: DriveAudioResolving {
 
         if !fileManager.fileExists(atPath: offlineURL.path) {
             if let cachedURL = existingFileURL(forFileID: item.id, in: cacheDirectory) {
-                try fileManager.copyItem(at: cachedURL, to: offlineURL)
+                do {
+                    try fileManager.moveItem(at: cachedURL, to: offlineURL)
+                } catch {
+                    try fileManager.copyItem(at: cachedURL, to: offlineURL)
+                    try? fileManager.removeItem(at: cachedURL)
+                }
             } else {
                 try await downloadMedia(fileId: item.id, expectedSize: item.size, to: offlineURL) { _ in }
             }
+        } else if let duplicateCachedURL = existingFileURL(forFileID: item.id, in: cacheDirectory) {
+            try? fileManager.removeItem(at: duplicateCachedURL)
         }
 
-        refreshStorageIndexes()
+        touchFile(offlineURL)
 
         let metadata = await AudioMetadataExtractor.extract(from: offlineURL)
         let artworkPath = saveArtworkIfPresent(metadata.artworkData, trackID: "gdrive-\(item.id)")
@@ -1115,6 +991,7 @@ final class GoogleDriveService: DriveAudioResolving {
         track.artworkRelativePath = artworkPath
 
         libraryService?.registerOfflineDriveTrack(track)
+        enforceCacheLimit(protectedFileIDs: [item.id])
         return track
     }
 
@@ -1126,82 +1003,108 @@ final class GoogleDriveService: DriveAudioResolving {
         refreshStorageIndexes()
     }
 
-    // MARK: - Delete from Google Drive (Confirmed by User in Deleted Album)
-
-    static func buildDeleteRequest(
-        fileId: String,
-        mode: DriveDeletionMode,
-        accessToken: String
-    ) throws -> URLRequest {
-        guard !fileId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw DriveError.missingFileID
-        }
-        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
-        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)") else {
-            throw DriveError.invalidRequestURL
-        }
-        components.queryItems = [
-            URLQueryItem(name: "supportsAllDrives", value: "true")
-        ]
-        guard let url = components.url else {
-            throw DriveError.invalidRequestURL
-        }
-
-        var request = URLRequest(url: url)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 30
-        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        switch mode {
-        case .permanent:
-            request.httpMethod = "DELETE"
-        case .moveToTrash:
-            request.httpMethod = "PATCH"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = Data("{\"trashed\":true}".utf8)
-        }
-
-        return request
+    func setMaxCacheSizeMB(_ newMB: Int, protectedFileIDs: Set<String> = []) {
+        let clamped = max(50, newMB)
+        maxCacheSizeMB = clamped
+        userDefaults.set(clamped, forKey: Self.maxCacheSizeMBDefaultsKey)
+        enforceCacheLimit(protectedFileIDs: protectedFileIDs)
     }
 
-    /// Deletes or trashes a single file on Google Drive via Drive REST API v3,
-    /// then cleans up its local offline/cached copy and removes it from saved Drive albums.
-    /// HTTP 404 is treated as already deleted on Google Drive so stale deleted items can be cleared.
-    func deleteFileFromDrive(fileId: String, mode: DriveDeletionMode) async throws {
-        try await performAuthorizedDeleteRequest(fileId: fileId, mode: mode, allowRetry: true)
-        cleanupLocalArtifactsForDeletedDriveFiles(Set([fileId]))
-    }
+    /// Enforces the shared max cache budget across temporary playback cache (`DriveAudioCache`)
+    /// and downloaded Drive tracks (`DriveOffline`).
+    ///
+    /// Eviction order:
+    /// 1. Deduplicate any temporary cache copy that already exists in `DriveOffline`.
+    /// 2. Evict least-recently-used temporary cache files first (`DriveAudioCache`).
+    /// 3. If still over the limit, evict least-recently-used downloaded Drive tracks (`DriveOffline`),
+    ///    keeping them in the user's Library as cloud Drive tracks.
+    /// Files in `protectedFileIDs` (e.g., the currently playing or just-downloaded track) are spared.
+    func enforceCacheLimit(protectedFileIDs: Set<String> = []) {
+        let limit = maxCacheSizeBytes
+        guard limit > 0 else {
+            refreshStorageIndexes()
+            return
+        }
 
-    /// Deletes or trashes multiple files on Google Drive sequentially with progress reporting.
-    /// Succeeding files are cleaned up immediately even if another file fails.
-    func deleteFilesFromDrive(
-        fileIds: [String],
-        mode: DriveDeletionMode,
-        onProgress: (@MainActor (_ completed: Int, _ total: Int) -> Void)? = nil
-    ) async -> DriveBatchDeleteResult {
-        var result = DriveBatchDeleteResult()
-        let uniqueIDs = Array(NSOrderedSet(array: fileIds)) as? [String] ?? fileIds
-        let total = uniqueIDs.count
+        var offlineEntries = cachedEntries(in: offlineDirectory)
+        let offlineIDs = Set(offlineEntries.map(\.fileId))
 
-        for (index, fileId) in uniqueIDs.enumerated() {
-            do {
-                try await performAuthorizedDeleteRequest(fileId: fileId, mode: mode, allowRetry: true)
-                result.deletedFileIDs.insert(fileId)
-            } catch {
-                result.failures.append((fileId: fileId, message: error.localizedDescription))
+        var tempEntries: [CachedFileEntry] = []
+        for entry in cachedEntries(in: cacheDirectory) {
+            if offlineIDs.contains(entry.fileId) {
+                try? fileManager.removeItem(at: entry.url)
+            } else {
+                tempEntries.append(entry)
             }
-            onProgress?(index + 1, total)
         }
 
-        if !result.deletedFileIDs.isEmpty {
-            cleanupLocalArtifactsForDeletedDriveFiles(result.deletedFileIDs)
+        var totalBytes = tempEntries.reduce(0) { $0 + $1.size } + offlineEntries.reduce(0) { $0 + $1.size }
+        if totalBytes <= limit {
+            refreshStorageIndexes()
+            return
         }
 
-        return result
+        // Tier 1: Evict temporary playback cache (least recently used first).
+        tempEntries.sort { $0.lastUsed < $1.lastUsed }
+        for entry in tempEntries {
+            guard totalBytes > limit else { break }
+            guard !protectedFileIDs.contains(entry.fileId) else { continue }
+            if (try? fileManager.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+            }
+        }
+
+        // Tier 2: If still over budget, evict downloaded Drive tracks (least recently used first).
+        if totalBytes > limit {
+            offlineEntries.sort { $0.lastUsed < $1.lastUsed }
+            for entry in offlineEntries {
+                guard totalBytes > limit else { break }
+                guard !protectedFileIDs.contains(entry.fileId) else { continue }
+                if (try? fileManager.removeItem(at: entry.url)) != nil {
+                    totalBytes -= entry.size
+                    libraryService?.removeOfflineDriveTrack(driveFileId: entry.fileId)
+                }
+            }
+        }
+
+        refreshStorageIndexes()
     }
 
-    private func cleanupLocalArtifactsForDeletedDriveFiles(_ fileIds: Set<String>) {
+    private struct CachedFileEntry {
+        let fileId: String
+        let url: URL
+        let size: Int64
+        let lastUsed: Date
+    }
+
+    private func cachedEntries(in directory: URL) -> [CachedFileEntry] {
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) else {
+            return []
+        }
+
+        return files.map { url in
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(values?.fileSize ?? 0)
+            let lastUsed = values?.contentModificationDate ?? .distantPast
+            let fileId = url.deletingPathExtension().lastPathComponent
+            return CachedFileEntry(fileId: fileId, url: url, size: size, lastUsed: lastUsed)
+        }
+    }
+
+    private func touchFile(_ url: URL, date: Date = Date()) {
+        try? fileManager.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    }
+
+    // MARK: - Local-Only Removal of Drive Tracks (Never Modifies Google Drive)
+
+    /// Removes local cached/offline copies and saved Drive album references for the given Drive file IDs.
+    /// Never modifies, trashes, or deletes any files on Google Drive.
+    func removeDriveFilesLocally(_ fileIds: Set<String>) {
+        guard !fileIds.isEmpty else { return }
+
         for fileId in fileIds {
             if let offlineURL = existingFileURL(forFileID: fileId, in: offlineDirectory) {
                 try? fileManager.removeItem(at: offlineURL)
@@ -1226,36 +1129,28 @@ final class GoogleDriveService: DriveAudioResolving {
         refreshStorageIndexes()
     }
 
-    private func performAuthorizedDeleteRequest(
-        fileId: String,
-        mode: DriveDeletionMode,
-        allowRetry: Bool
-    ) async throws {
-        let token = try await validAccessToken()
-        let request = try Self.buildDeleteRequest(fileId: fileId, mode: mode, accessToken: token)
-
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw DriveError.invalidResponse
-        }
-
-        if http.statusCode == 401 && allowRetry {
-            try await performAuthorizedDeleteRequest(fileId: fileId, mode: mode, allowRetry: false)
-            return
-        }
-
-        // 2xx = deleted/trashed; 404 = file was already deleted outside the app.
-        if (200...299).contains(http.statusCode) || http.statusCode == 404 {
-            return
-        }
-
-        throw Self.parseAPIError(statusCode: http.statusCode, data: data)
-    }
-
     func clearAudioCache() {
         if let files = try? fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil) {
             for file in files {
                 try? fileManager.removeItem(at: file)
+            }
+        }
+        refreshStorageIndexes()
+    }
+
+    /// Clears both temporary playback cache and downloaded offline Drive tracks.
+    /// Keeps all Drive tracks in the Library (they can still be streamed) and never touches Google Drive.
+    func clearAllCache() {
+        if let files = try? fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil) {
+            for file in files {
+                try? fileManager.removeItem(at: file)
+            }
+        }
+        if let files = try? fileManager.contentsOfDirectory(at: offlineDirectory, includingPropertiesForKeys: nil) {
+            for file in files {
+                let fileId = file.deletingPathExtension().lastPathComponent
+                try? fileManager.removeItem(at: file)
+                libraryService?.removeOfflineDriveTrack(driveFileId: fileId)
             }
         }
         refreshStorageIndexes()
@@ -1446,7 +1341,7 @@ final class GoogleDriveService: DriveAudioResolving {
             return .apiError(statusCode: statusCode, message: "Your Google session expired. Please sign in again.")
         }
         if statusCode == 403 {
-            return .apiError(statusCode: statusCode, message: "Google Drive access was denied (HTTP 403). Check Drive permissions and API access.")
+            return .apiError(statusCode: statusCode, message: "Couldn't access this file in Google Drive. Please try again.")
         }
         return .apiError(statusCode: statusCode, message: "Google Drive returned HTTP \(statusCode).")
     }

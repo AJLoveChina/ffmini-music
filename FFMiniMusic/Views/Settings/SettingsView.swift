@@ -4,11 +4,11 @@ struct SettingsView: View {
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(GoogleDriveService.self) private var driveService
     @Environment(LocalMusicLibraryService.self) private var library
+    @Environment(AudioPlayerService.self) private var player
 
-    @State private var cacheSize: Int64 = 0
-    @State private var offlineSize: Int64 = 0
+    @State private var usedCacheSize: Int64 = 0
     @State private var showClearCacheConfirmation = false
-    @State private var showRevokeConfirmation = false
+    @State private var showDisconnectConfirmation = false
 
     private var appVersionText: String {
         let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -16,13 +16,15 @@ struct SettingsView: View {
         return "\(shortVersion) (\(build))"
     }
 
-    private var totalLibraryTrackCount: Int {
-        LibraryTrackCatalog.combinedTracks(
-            localTracks: library.tracks,
-            driveAlbums: driveService.driveAlbums,
-            deletedTrackIDs: library.deletedTrackIDs,
-            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
-        ).count
+    private var maxCacheSizeBinding: Binding<Int> {
+        Binding(
+            get: { driveService.maxCacheSizeMB },
+            set: { newMB in
+                let protected: Set<String> = player.currentTrack?.driveFileId.map { [$0] } ?? []
+                driveService.setMaxCacheSizeMB(newMB, protectedFileIDs: protected)
+                refreshStorageStats()
+            }
+        )
     }
 
     var body: some View {
@@ -34,15 +36,15 @@ struct SettingsView: View {
                             AsyncImage(url: googleAuth.userAvatarURL) { image in
                                 image.resizable().scaledToFill()
                             } placeholder: {
-                                Image(systemName: "person.circle.fill")
-                                    .font(.largeTitle)
+                                Image(systemName: "person.fill")
+                                    .font(.title2)
                                     .foregroundStyle(.secondary)
                             }
-                            .frame(width: 44, height: 44)
+                            .frame(width: 40, height: 40)
                             .clipShape(Circle())
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(googleAuth.userName ?? "Google User")
+                                Text(googleAuth.userName ?? "Google Account")
                                     .font(.headline)
                                 if let email = googleAuth.userEmail {
                                     Text(email)
@@ -52,16 +54,11 @@ struct SettingsView: View {
                             }
                         }
 
-                        LabeledContent("Drive Access") {
-                            Text(googleAuth.hasDriveScope ? "Per-file (drive.file)" : "Missing")
-                                .foregroundStyle(googleAuth.hasDriveScope ? .green : .orange)
-                        }
-
                         if !googleAuth.hasDriveScope {
                             Button {
                                 Task { _ = await googleAuth.requestDriveScopeIfNeeded() }
                             } label: {
-                                Label("Grant Google Drive Access", systemImage: "lock.open.fill")
+                                Label("Connect Google Drive", systemImage: "externaldrive.fill.badge.icloud")
                             }
                             .disabled(googleAuth.isBusy)
                         }
@@ -74,9 +71,9 @@ struct SettingsView: View {
                         .disabled(googleAuth.isBusy)
 
                         Button(role: .destructive) {
-                            showRevokeConfirmation = true
+                            showDisconnectConfirmation = true
                         } label: {
-                            Label("Disconnect & Revoke Drive Access", systemImage: "hand.raised.slash")
+                            Label("Disconnect Google Account", systemImage: "hand.raised.slash")
                         }
                         .disabled(googleAuth.isBusy)
                     } else {
@@ -90,39 +87,45 @@ struct SettingsView: View {
                             }
                             .disabled(googleAuth.isBusy)
                         } else {
-                            Label("Configure Secrets.xcconfig first", systemImage: "exclamationmark.triangle.fill")
+                            Label("Google Drive is unavailable in this build", systemImage: "exclamationmark.triangle.fill")
                                 .font(.footnote)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
 
-                Section("Storage & Offline Cache") {
-                    LabeledContent("Library Tracks", value: "\(totalLibraryTrackCount)")
-                    LabeledContent("Google Drive Albums", value: "\(driveService.driveAlbums.count)")
-                    LabeledContent("Deleted Album Tracks", value: "\(library.deletedTracks.count)")
-                    LabeledContent("Offline Drive Downloads", value: formatBytes(offlineSize))
-                    LabeledContent("Drive Playback Cache", value: formatBytes(cacheSize))
+                Section("Library") {
+                    NavigationLink {
+                        DeletedAlbumDetailView()
+                    } label: {
+                        HStack {
+                            Label("Deleted Tracks", systemImage: "trash")
+                            Spacer()
+                            Text("\(library.deletedTracks.count)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section {
+                    LabeledContent("Cache Used", value: "\(formatBytes(usedCacheSize)) / \(driveService.maxCacheSizeMB) MB")
+
+                    Picker("Max Cache Size", selection: maxCacheSizeBinding) {
+                        ForEach(GoogleDriveService.cacheSizeOptionsMB, id: \.self) { sizeMB in
+                            Text("\(sizeMB) MB").tag(sizeMB)
+                        }
+                    }
 
                     Button(role: .destructive) {
                         showClearCacheConfirmation = true
                     } label: {
-                        Label("Clear Drive Playback Cache", systemImage: "trash")
+                        Label("Clear Cache", systemImage: "trash")
                     }
-                    .disabled(cacheSize == 0)
-                }
-
-                Section("OAuth & Privacy") {
-                    LabeledContent("Auth Mode", value: "Client-side PKCE (No backend)")
-                    LabeledContent("Drive Scope", value: "Per-file only (drive.file)")
-                    LabeledContent("Google Client ID") {
-                        Text(googleAuth.isConfigured ? "Configured" : "Placeholder")
-                            .foregroundStyle(googleAuth.isConfigured ? .green : .orange)
-                    }
-                    LabeledContent("Google Drive Picker") {
-                        Text(googleAuth.isConfigured ? "Direct OAuth (First-Party)" : "Requires Client ID")
-                            .foregroundStyle(googleAuth.isConfigured ? .green : .orange)
-                    }
+                    .disabled(usedCacheSize == 0)
+                } header: {
+                    Text("Storage")
+                } footer: {
+                    Text("Temporary cache and downloaded Drive tracks share this limit. When full, the oldest temporary cache is cleared first, followed by least-recently-played downloads.")
                 }
 
                 Section("About") {
@@ -134,37 +137,36 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .onAppear { refreshStorageStats() }
             .confirmationDialog(
-                "Clear Google Drive Playback Cache?",
+                "Clear Cache?",
                 isPresented: $showClearCacheConfirmation,
                 titleVisibility: .visible
             ) {
                 Button("Clear Cache", role: .destructive) {
-                    driveService.clearAudioCache()
+                    driveService.clearAllCache()
                     refreshStorageStats()
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This removes temporary cached audio files from Google Drive. Your local files and explicitly downloaded offline tracks are kept.")
+                Text("This clears temporary playback cache and downloaded Google Drive tracks. Your local files and Google Drive files are not affected.")
             }
             .confirmationDialog(
-                "Disconnect & Revoke Google Access?",
-                isPresented: $showRevokeConfirmation,
+                "Disconnect Google Account?",
+                isPresented: $showDisconnectConfirmation,
                 titleVisibility: .visible
             ) {
-                Button("Disconnect & Revoke", role: .destructive) {
+                Button("Disconnect", role: .destructive) {
                     Task { await googleAuth.disconnect() }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This signs you out and revokes FFMini Music's Google Drive permission token on Google's servers.")
+                Text("This signs you out and disconnects FFMini Music from your Google account.")
             }
             .withMiniPlayer()
         }
     }
 
     private func refreshStorageStats() {
-        cacheSize = driveService.cacheSizeBytes()
-        offlineSize = driveService.offlineSizeBytes()
+        usedCacheSize = driveService.totalCacheSizeBytes
     }
 
     private func formatBytes(_ bytes: Int64) -> String {
