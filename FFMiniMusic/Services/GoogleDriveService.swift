@@ -196,26 +196,126 @@ private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, 
     }
 }
 
+enum CacheSizeOption: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case mb200 = "200"
+    case mb500 = "500"
+    case mb1000 = "1000"
+    case mb2000 = "2000"
+    case unlimited = "unlimited"
+
+    static let `default`: CacheSizeOption = .mb1000
+    static let finiteCases: [CacheSizeOption] = [.mb200, .mb500, .mb1000, .mb2000]
+
+    var id: String { rawValue }
+
+    var megabytes: Int? {
+        switch self {
+        case .mb200: return 200
+        case .mb500: return 500
+        case .mb1000: return 1000
+        case .mb2000: return 2000
+        case .unlimited: return nil
+        }
+    }
+
+    var byteLimit: Int64? {
+        megabytes.map { Int64($0) * 1_000_000 }
+    }
+
+    var isUnlimited: Bool {
+        self == .unlimited
+    }
+
+    var isDefault: Bool {
+        self == Self.default
+    }
+
+    /// Clean display label for rows, alerts, and summary text (e.g., "1000 MB", "Unlimited").
+    var displayName: String {
+        switch self {
+        case .mb200: return "200 MB"
+        case .mb500: return "500 MB"
+        case .mb1000: return "1000 MB"
+        case .mb2000: return "2000 MB"
+        case .unlimited: return "Unlimited"
+        }
+    }
+
+    /// Picker menu label showing "(Default)" on the 1000 MB default option.
+    var menuLabel: String {
+        isDefault ? "\(displayName) (Default)" : displayName
+    }
+
+    /// Migrates a legacy saved MB cap (e.g., 100, 250, 5000) to the nearest valid preset.
+    static func migrated(fromLegacyMB legacyMB: Int) -> CacheSizeOption {
+        guard legacyMB > 0 else { return .default }
+        if let exact = finiteCases.first(where: { $0.megabytes == legacyMB }) {
+            return exact
+        }
+        // Values above the highest finite preset (e.g., 5 GB, 10 GB, 20 GB) migrate to Unlimited
+        // so returning users do not lose already-downloaded tracks on upgrade.
+        if legacyMB > 2000 {
+            return .unlimited
+        }
+
+        var best: CacheSizeOption = .default
+        var bestDistance = Int.max
+        for option in finiteCases {
+            guard let mb = option.megabytes else { continue }
+            let distance = abs(mb - legacyMB)
+            if distance < bestDistance || (distance == bestDistance && mb > (best.megabytes ?? 0)) {
+                best = option
+                bestDistance = distance
+            }
+        }
+        return best
+    }
+}
+
 @MainActor
 @Observable
 final class GoogleDriveService: DriveAudioResolving {
     private static let driveFilesEndpoint = "https://www.googleapis.com/drive/v3/files"
-    static let defaultMaxCacheSizeMB = 500
-    static let cacheSizeOptionsMB: [Int] = [100, 250, 500, 1000, 2000, 5000, 10000, 20000]
-    static let maxCacheSizeMBDefaultsKey = "ffmini.drive.maxCacheSizeMB"
+    static let maxCacheSizeOptionDefaultsKey = "maxCacheSizeOption"
+    static let legacyMaxCacheSizeMBDefaultsKey = "ffmini.drive.maxCacheSizeMB"
+    static let minimumAvailableStorageBytes: Int64 = 1_000_000_000
+    static let lowStorageWarningThresholdBytes: Int64 = 2_000_000_000
 
-    nonisolated static func formatCacheSizeMB(_ sizeMB: Int) -> String {
-        if sizeMB >= 1000 && sizeMB % 1000 == 0 {
-            return "\(sizeMB / 1000) GB"
-        }
-        return "\(sizeMB) MB"
+    nonisolated static func deviceAvailableStorageBytes() -> Int64? {
+        let homeURL = URL(fileURLWithPath: NSHomeDirectory())
+        let values = try? homeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
     }
 
-    nonisolated static func availableCacheSizeOptionsMB(including currentMB: Int) -> [Int] {
-        guard currentMB > 0, !cacheSizeOptionsMB.contains(currentMB) else {
-            return cacheSizeOptionsMB
+    nonisolated static func formatDeviceStorageBytes(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useGB, .useMB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: max(0, bytes))
+    }
+
+    static func loadOrMigrateMaxCacheSizeOption(from userDefaults: UserDefaults) -> CacheSizeOption {
+        if let savedRaw = userDefaults.string(forKey: maxCacheSizeOptionDefaultsKey) {
+            if let option = CacheSizeOption(rawValue: savedRaw) {
+                return option
+            }
+            if let parsedMB = Int(savedRaw) {
+                let migrated = CacheSizeOption.migrated(fromLegacyMB: parsedMB)
+                userDefaults.set(migrated.rawValue, forKey: maxCacheSizeOptionDefaultsKey)
+                return migrated
+            }
+            userDefaults.set(CacheSizeOption.default.rawValue, forKey: maxCacheSizeOptionDefaultsKey)
+            return .default
         }
-        return (cacheSizeOptionsMB + [currentMB]).sorted()
+
+        if userDefaults.object(forKey: legacyMaxCacheSizeMBDefaultsKey) != nil {
+            let legacyMB = userDefaults.integer(forKey: legacyMaxCacheSizeMBDefaultsKey)
+            let migrated = CacheSizeOption.migrated(fromLegacyMB: legacyMB)
+            userDefaults.set(migrated.rawValue, forKey: maxCacheSizeOptionDefaultsKey)
+            return migrated
+        }
+
+        return .default
     }
 
     private(set) var activeDownloads: [String: Double] = [:]
@@ -223,14 +323,19 @@ final class GoogleDriveService: DriveAudioResolving {
     private(set) var cachedFileIDs: Set<String> = []
     private(set) var driveAlbums: [DriveAlbum] = []
     private(set) var refreshingAlbumIDs: Set<String> = []
-    private(set) var maxCacheSizeMB: Int
+    private(set) var maxCacheSizeOption: CacheSizeOption
+    private(set) var isCachingPausedForLowStorage: Bool = false
     private(set) var catalogRevision: Int = 0
 
     /// Optional byte-level override for unit tests so eviction can be tested with tiny files.
     var maxCacheBytesOverrideForTesting: Int64?
 
-    var maxCacheSizeBytes: Int64 {
-        maxCacheBytesOverrideForTesting ?? Int64(maxCacheSizeMB) * 1_000_000
+    /// Effective byte cap, or `nil` when `Unlimited` is active (and no test override is set).
+    var maxCacheSizeBytes: Int64? {
+        if let override = maxCacheBytesOverrideForTesting {
+            return override
+        }
+        return maxCacheSizeOption.byteLimit
     }
 
     var totalCacheSizeBytes: Int64 {
@@ -240,6 +345,7 @@ final class GoogleDriveService: DriveAudioResolving {
     private var activeDownloadTokens: [String: UUID] = [:]
     private var currentUser: GIDGoogleUser?
     private let accessTokenProvider: (@MainActor () async throws -> String)?
+    private let availableStorageBytesProvider: () -> Int64?
     private let session: URLSession
     private let userDefaults: UserDefaults
     private let fileManager = FileManager.default
@@ -259,7 +365,8 @@ final class GoogleDriveService: DriveAudioResolving {
         libraryService: LocalMusicLibraryService? = nil,
         session: URLSession = .shared,
         userDefaults: UserDefaults = .standard,
-        accessTokenProvider: (@MainActor () async throws -> String)? = nil
+        accessTokenProvider: (@MainActor () async throws -> String)? = nil,
+        availableStorageBytesProvider: @escaping () -> Int64? = { GoogleDriveService.deviceAvailableStorageBytes() }
     ) {
         let defaultCacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         self.cacheDirectory = cacheDirectory ?? defaultCacheRoot.appendingPathComponent("DriveAudioCache", isDirectory: true)
@@ -269,9 +376,8 @@ final class GoogleDriveService: DriveAudioResolving {
         self.session = session
         self.userDefaults = userDefaults
         self.accessTokenProvider = accessTokenProvider
-
-        let storedMB = userDefaults.integer(forKey: Self.maxCacheSizeMBDefaultsKey)
-        self.maxCacheSizeMB = storedMB >= 50 ? storedMB : Self.defaultMaxCacheSizeMB
+        self.availableStorageBytesProvider = availableStorageBytesProvider
+        self.maxCacheSizeOption = Self.loadOrMigrateMaxCacheSizeOption(from: userDefaults)
 
         ensureDirectoriesExist()
         refreshStorageIndexes()
@@ -289,6 +395,14 @@ final class GoogleDriveService: DriveAudioResolving {
     private func ensureDirectoriesExist() {
         try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: offlineDirectory, withIntermediateDirectories: true)
+        excludeFromBackup(offlineDirectory)
+    }
+
+    private func excludeFromBackup(_ url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
     }
 
     func refreshStorageIndexes() {
@@ -1030,6 +1144,7 @@ final class GoogleDriveService: DriveAudioResolving {
 
         if let offlineURL = existingFileURL(forFileID: fileId, in: offlineDirectory) {
             touchFile(offlineURL)
+            excludeFromBackup(offlineURL)
             return offlineURL
         }
 
@@ -1038,10 +1153,13 @@ final class GoogleDriveService: DriveAudioResolving {
             return cachedURL
         }
 
+        try enforceDiskSpaceSafetyGuard(protectedFileIDs: [fileId])
+
         let ext = track.fileExtension ?? "mp3"
         let filename = "\(fileId).\(ext)"
         let destination = offlineDirectory.appendingPathComponent(filename)
         try await downloadMedia(fileId: fileId, expectedSize: track.fileSize, to: destination, progress: progress)
+        excludeFromBackup(destination)
         touchFile(destination)
 
         var cachedTrack = track
@@ -1069,12 +1187,14 @@ final class GoogleDriveService: DriveAudioResolving {
                     try? fileManager.removeItem(at: cachedURL)
                 }
             } else {
+                try enforceDiskSpaceSafetyGuard(protectedFileIDs: [item.id])
                 try await downloadMedia(fileId: item.id, expectedSize: item.size, to: offlineURL) { _ in }
             }
         } else if let duplicateCachedURL = existingFileURL(forFileID: item.id, in: cacheDirectory) {
             try? fileManager.removeItem(at: duplicateCachedURL)
         }
 
+        excludeFromBackup(offlineURL)
         touchFile(offlineURL)
 
         let metadata = await AudioMetadataExtractor.extract(from: offlineURL)
@@ -1111,11 +1231,46 @@ final class GoogleDriveService: DriveAudioResolving {
         refreshStorageIndexes()
     }
 
-    func setMaxCacheSizeMB(_ newMB: Int, protectedFileIDs: Set<String> = []) {
-        let clamped = max(50, newMB)
-        maxCacheSizeMB = clamped
-        userDefaults.set(clamped, forKey: Self.maxCacheSizeMBDefaultsKey)
+    func setMaxCacheSizeOption(_ newOption: CacheSizeOption, protectedFileIDs: Set<String> = []) {
+        maxCacheSizeOption = newOption
+        userDefaults.set(newOption.rawValue, forKey: Self.maxCacheSizeOptionDefaultsKey)
         enforceCacheLimit(protectedFileIDs: protectedFileIDs)
+    }
+
+    /// Guards against filling the device's storage before caching or downloading a new track.
+    /// If remaining device capacity is below 1 GB, triggers LRU eviction of least-recently-played
+    /// cached tracks until at least 1 GB is free. If space remains below 1 GB, pauses automatic
+    /// caching and throws `DriveError.insufficientStorage`.
+    func enforceDiskSpaceSafetyGuard(protectedFileIDs: Set<String> = []) throws {
+        guard let initialAvailable = availableStorageBytesProvider() else {
+            isCachingPausedForLowStorage = false
+            return
+        }
+
+        let threshold = Self.minimumAvailableStorageBytes
+        if initialAvailable >= threshold {
+            isCachingPausedForLowStorage = false
+            return
+        }
+
+        var allEntries = deduplicatedCacheEntries()
+        let reclaimed = evictLRUEntries(
+            from: &allEntries,
+            reclaimTargetBytes: threshold - initialAvailable,
+            protectedFileIDs: protectedFileIDs
+        )
+        refreshStorageIndexes()
+
+        let effectiveAvailable = max(
+            initialAvailable + reclaimed,
+            availableStorageBytesProvider() ?? (initialAvailable + reclaimed)
+        )
+        if effectiveAvailable < threshold {
+            isCachingPausedForLowStorage = true
+            throw DriveError.insufficientStorage
+        }
+
+        isCachingPausedForLowStorage = false
     }
 
     /// Enforces a single unified max cache budget across all cached and manually downloaded
@@ -1123,16 +1278,47 @@ final class GoogleDriveService: DriveAudioResolving {
     ///
     /// Eviction order:
     /// 1. Deduplicate any legacy `DriveAudioCache` copy that already exists in `DriveOffline`.
-    /// 2. Evict least-recently-used tracks across the entire unified pool equally, keeping them
-    ///    in the user's Library as cloud Drive tracks.
+    /// 2. When a finite byte cap is active, evict least-recently-used tracks across the unified
+    ///    pool equally, keeping them in the user's Library as cloud Drive tracks. (Skipped when
+    ///    `Unlimited` is selected.)
+    /// 3. Enforce the 1 GB device-storage safety guard so caching never fills the device.
     /// Files in `protectedFileIDs` (e.g., the currently playing or just-downloaded track) are spared.
     func enforceCacheLimit(protectedFileIDs: Set<String> = []) {
-        let limit = maxCacheSizeBytes
-        guard limit > 0 else {
-            refreshStorageIndexes()
-            return
+        var allEntries = deduplicatedCacheEntries()
+
+        if let limit = maxCacheSizeBytes, limit > 0 {
+            let totalBytes = allEntries.reduce(0) { $0 + $1.size }
+            if totalBytes > limit {
+                _ = evictLRUEntries(
+                    from: &allEntries,
+                    reclaimTargetBytes: totalBytes - limit,
+                    protectedFileIDs: protectedFileIDs
+                )
+            }
         }
 
+        if let available = availableStorageBytesProvider() {
+            let threshold = Self.minimumAvailableStorageBytes
+            if available < threshold {
+                let reclaimed = evictLRUEntries(
+                    from: &allEntries,
+                    reclaimTargetBytes: threshold - available,
+                    protectedFileIDs: protectedFileIDs
+                )
+                let effectiveAvailable = max(
+                    available + reclaimed,
+                    availableStorageBytesProvider() ?? (available + reclaimed)
+                )
+                isCachingPausedForLowStorage = effectiveAvailable < threshold
+            } else {
+                isCachingPausedForLowStorage = false
+            }
+        }
+
+        refreshStorageIndexes()
+    }
+
+    private func deduplicatedCacheEntries() -> [CachedFileEntry] {
         let offlineEntries = cachedEntries(in: offlineDirectory, isOfflineDirectory: true)
         let offlineIDs = Set(offlineEntries.map(\.fileId))
 
@@ -1144,42 +1330,56 @@ final class GoogleDriveService: DriveAudioResolving {
                 allEntries.append(entry)
             }
         }
+        return allEntries
+    }
 
-        var totalBytes = allEntries.reduce(0) { $0 + $1.size }
-        if totalBytes <= limit {
-            refreshStorageIndexes()
-            return
-        }
+    @discardableResult
+    private func evictLRUEntries(
+        from entries: inout [CachedFileEntry],
+        reclaimTargetBytes: Int64,
+        protectedFileIDs: Set<String>
+    ) -> Int64 {
+        guard reclaimTargetBytes > 0 else { return 0 }
+        entries.sort { $0.lastUsed < $1.lastUsed }
 
-        // Unified LRU eviction: treat cached and manually downloaded Drive tracks equally.
-        allEntries.sort { $0.lastUsed < $1.lastUsed }
-        for entry in allEntries {
-            guard totalBytes > limit else { break }
-            guard !protectedFileIDs.contains(entry.fileId) else { continue }
-            if (try? fileManager.removeItem(at: entry.url)) != nil {
-                totalBytes -= entry.size
-                if entry.isOfflineDirectory {
-                    libraryService?.removeOfflineDriveTrack(driveFileId: entry.fileId)
+        var reclaimed: Int64 = 0
+        var surviving: [CachedFileEntry] = []
+        surviving.reserveCapacity(entries.count)
+
+        for entry in entries {
+            if reclaimed < reclaimTargetBytes && !protectedFileIDs.contains(entry.fileId) {
+                if (try? fileManager.removeItem(at: entry.url)) != nil {
+                    reclaimed += entry.size
+                    if entry.isOfflineDirectory {
+                        libraryService?.removeOfflineDriveTrack(driveFileId: entry.fileId)
+                    }
+                    continue
                 }
             }
+            surviving.append(entry)
         }
 
-        refreshStorageIndexes()
+        entries = surviving
+        return reclaimed
     }
 
     struct CacheDownloadEstimate: Equatable, Sendable {
         let trackCount: Int
         let currentUsedBytes: Int64
         let estimatedDownloadBytes: Int64
-        let maxCacheBytes: Int64
+        let maxCacheBytes: Int64?
         let unknownSizeCount: Int
+
+        var isUnlimited: Bool {
+            maxCacheBytes == nil
+        }
 
         var projectedTotalBytes: Int64 {
             currentUsedBytes + estimatedDownloadBytes
         }
 
         var exceedsCacheLimit: Bool {
-            guard trackCount > 0, maxCacheBytes > 0 else { return false }
+            guard trackCount > 0, let maxCacheBytes, maxCacheBytes > 0 else { return false }
             if projectedTotalBytes > maxCacheBytes {
                 return true
             }
@@ -1193,20 +1393,26 @@ final class GoogleDriveService: DriveAudioResolving {
         }
 
         var batchAloneExceedsCacheLimit: Bool {
-            maxCacheBytes > 0 && estimatedDownloadBytes > maxCacheBytes
+            guard let maxCacheBytes, maxCacheBytes > 0 else { return false }
+            return estimatedDownloadBytes > maxCacheBytes
         }
 
-        func higherCacheSizeOptionsMB(
-            from options: [Int] = GoogleDriveService.cacheSizeOptionsMB
-        ) -> [Int] {
-            options
-                .filter { $0 > 0 && Int64($0) * 1_000_000 > maxCacheBytes }
-                .sorted()
+        func higherCacheSizeOptions(
+            from options: [CacheSizeOption] = CacheSizeOption.allCases
+        ) -> [CacheSizeOption] {
+            guard let maxCacheBytes, maxCacheBytes > 0 else { return [] }
+            return options.filter { option in
+                guard let byteLimit = option.byteLimit else {
+                    return true
+                }
+                return byteLimit > maxCacheBytes
+            }
         }
 
-        func fitsWithinCacheLimit(sizeMB: Int) -> Bool {
-            guard sizeMB > 0 else { return false }
-            let candidateBytes = Int64(sizeMB) * 1_000_000
+        func fitsWithinCacheLimit(option: CacheSizeOption) -> Bool {
+            guard let candidateBytes = option.byteLimit else {
+                return true
+            }
             if currentUsedBytes >= candidateBytes {
                 return false
             }
@@ -1216,25 +1422,25 @@ final class GoogleDriveService: DriveAudioResolving {
             return candidateBytes >= projectedTotalBytes
         }
 
-        func minimumFittingCacheSizeMB(
-            from options: [Int] = GoogleDriveService.cacheSizeOptionsMB
-        ) -> Int? {
-            higherCacheSizeOptionsMB(from: options).first { fitsWithinCacheLimit(sizeMB: $0) }
+        func minimumFittingCacheSizeOption(
+            from options: [CacheSizeOption] = CacheSizeOption.allCases
+        ) -> CacheSizeOption? {
+            higherCacheSizeOptions(from: options).first { fitsWithinCacheLimit(option: $0) }
         }
 
-        func recommendedCacheSizeMB(
-            from options: [Int] = GoogleDriveService.cacheSizeOptionsMB
-        ) -> Int? {
-            minimumFittingCacheSizeMB(from: options) ?? higherCacheSizeOptionsMB(from: options).last
+        func recommendedCacheSizeOption(
+            from options: [CacheSizeOption] = CacheSizeOption.allCases
+        ) -> CacheSizeOption? {
+            minimumFittingCacheSizeOption(from: options) ?? higherCacheSizeOptions(from: options).last
         }
 
         var hasMultipleHigherCacheOptions: Bool {
-            higherCacheSizeOptionsMB().count > 1
+            higherCacheSizeOptions().count > 1
         }
 
         var warningMessage: String {
             let songsText = trackCount == 1 ? "song" : "songs"
-            let limitText = ByteCountFormatter.string(fromByteCount: maxCacheBytes, countStyle: .file)
+            let limitText = maxCacheBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Unlimited"
             let usedText = ByteCountFormatter.string(fromByteCount: currentUsedBytes, countStyle: .file)
 
             guard estimatedDownloadBytes > 0 else {
@@ -1386,6 +1592,11 @@ final class GoogleDriveService: DriveAudioResolving {
                 libraryService?.removeOfflineDriveTrack(driveFileId: fileId)
             }
         }
+        if let available = availableStorageBytesProvider() {
+            isCachingPausedForLowStorage = available < Self.minimumAvailableStorageBytes
+        } else {
+            isCachingPausedForLowStorage = false
+        }
         refreshStorageIndexes()
     }
 
@@ -1460,6 +1671,7 @@ final class GoogleDriveService: DriveAudioResolving {
             try fileManager.removeItem(at: destinationURL)
         }
         try fileManager.moveItem(at: tempFileURL, to: destinationURL)
+        excludeFromBackup(destinationURL)
     }
 
     // MARK: - Authorized HTTP Helpers
@@ -1605,11 +1817,13 @@ final class GoogleDriveService: DriveAudioResolving {
         guard let data, !data.isEmpty else { return nil }
         let artworkDir = documentsDirectory.appendingPathComponent("Artwork", isDirectory: true)
         try? fileManager.createDirectory(at: artworkDir, withIntermediateDirectories: true)
+        excludeFromBackup(artworkDir)
         let safeID = trackID.replacingOccurrences(of: "/", with: "_")
         let filename = "\(safeID).jpg"
         let destination = artworkDir.appendingPathComponent(filename)
         do {
             try data.write(to: destination, options: .atomic)
+            excludeFromBackup(destination)
             return "Artwork/\(filename)"
         } catch {
             return nil
@@ -1623,6 +1837,7 @@ final class GoogleDriveService: DriveAudioResolving {
         case albumNotFound
         case invalidRequestURL
         case invalidResponse
+        case insufficientStorage
         case apiError(statusCode: Int, message: String)
 
         var errorDescription: String? {
@@ -1639,6 +1854,8 @@ final class GoogleDriveService: DriveAudioResolving {
                 return "Could not construct a valid Google Drive request URL."
             case .invalidResponse:
                 return "Received an unexpected response from Google Drive."
+            case .insufficientStorage:
+                return "Caching is paused because device storage is below 1 GB. Free up space on your iPhone to continue."
             case .apiError(_, let message):
                 return message
             }

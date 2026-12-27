@@ -6,6 +6,7 @@ struct NowPlayingView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var isShowingQueue = false
+    @State private var isShowingSleepTimer = false
 
     private let secondaryControlSize: CGFloat = 44
     private let skipControlSize: CGFloat = 48
@@ -82,6 +83,15 @@ struct NowPlayingView: View {
                         Text(player.queue.playbackMode.displayName)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
+
+                        Spacer()
+
+                        NowPlayingSleepTimerButton(
+                            sleepTimer: player.sleepTimer,
+                            controlSize: secondaryControlSize
+                        ) {
+                            isShowingSleepTimer = true
+                        }
                     }
                     .padding(.horizontal, 28)
 
@@ -106,6 +116,9 @@ struct NowPlayingView: View {
             }
             .sheet(isPresented: $isShowingQueue) {
                 UpNextQueueSheet()
+            }
+            .sheet(isPresented: $isShowingSleepTimer) {
+                SleepTimerSheet()
             }
         }
     }
@@ -294,3 +307,65 @@ private struct AirPlayRoutePicker: UIViewRepresentable {
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
+
+/// Isolated subview so only the sleep timer button re-renders on 1-second countdown ticks.
+private struct NowPlayingSleepTimerButton: View {
+    let sleepTimer: SleepTimerManager
+    let controlSize: CGFloat
+    let action: () -> Void
+
+    private var activeBadgeText: String? {
+        if sleepTimer.pendingStopAfterCurrentTrack {
+            return "Track end"
+        }
+        if sleepTimer.isFadingOut {
+            return "Fading"
+        }
+        if sleepTimer.endDate != nil {
+            return sleepTimer.formattedRemainingTime
+        }
+        return nil
+    }
+
+    private var accessibilityLabelText: String {
+        if sleepTimer.pendingStopAfterCurrentTrack {
+            return "Sleep Timer, stopping after current track"
+        }
+        if sleepTimer.isFadingOut {
+            return "Sleep Timer, fading out"
+        }
+        if sleepTimer.endDate != nil {
+            return "Sleep Timer, \(sleepTimer.formattedRemainingTime) remaining"
+        }
+        return "Sleep Timer"
+    }
+
+    var body: some View {
+        Button(action: action) {
+            if let badgeText = activeBadgeText {
+                HStack(spacing: 5) {
+                    Image(systemName: "moon.zzz.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(badgeText)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                .frame(minHeight: controlSize)
+                .contentShape(Rectangle())
+            } else {
+                Image(systemName: "moon.zzz")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: controlSize, height: controlSize)
+                    .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabelText)
+    }
+}
+

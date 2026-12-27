@@ -223,10 +223,14 @@ struct LibraryView: View {
                 ),
                 presenting: pendingDownloadConfirmation
             ) { pending in
-                if let recommendedMB = pending.estimate.recommendedCacheSizeMB() {
-                    Button("Increase to \(GoogleDriveService.formatCacheSizeMB(recommendedMB)) & Download") {
+                if let recommendedOption = pending.estimate.recommendedCacheSizeOption() {
+                    Button(
+                        recommendedOption.isUnlimited
+                            ? "Set to Unlimited & Download"
+                            : "Increase to \(recommendedOption.displayName) & Download"
+                    ) {
                         pendingDownloadConfirmation = nil
-                        applyCacheLimitAndDownload(recommendedMB, pending: pending)
+                        applyCacheLimitAndDownload(recommendedOption, pending: pending)
                     }
                 }
                 if pending.estimate.hasMultipleHigherCacheOptions {
@@ -265,9 +269,9 @@ struct LibraryView: View {
         .sheet(item: $pendingCacheLimitSelection) { pending in
             CacheLimitPickerSheet(
                 estimate: pending.estimate,
-                currentLimitMB: driveService.maxCacheSizeMB
-            ) { newLimitMB in
-                applyCacheLimitAndDownload(newLimitMB, pending: pending)
+                currentLimitOption: driveService.maxCacheSizeOption
+            ) { newOption in
+                applyCacheLimitAndDownload(newOption, pending: pending)
             }
         }
     }
@@ -931,10 +935,10 @@ struct LibraryView: View {
         startBatchDownload(targets)
     }
 
-    private func applyCacheLimitAndDownload(_ newLimitMB: Int, pending: PendingDownloadConfirmation) {
+    private func applyCacheLimitAndDownload(_ newOption: CacheSizeOption, pending: PendingDownloadConfirmation) {
         let protected: Set<String> = player.currentTrack?.driveFileId.map { [$0] } ?? []
-        driveService.setMaxCacheSizeMB(newLimitMB, protectedFileIDs: protected)
-        showToast("Max cache limit set to \(GoogleDriveService.formatCacheSizeMB(newLimitMB))")
+        driveService.setMaxCacheSizeOption(newOption, protectedFileIDs: protected)
+        showToast("Max cache limit set to \(newOption.displayName)")
         if pending.exitsSelectionModeOnConfirm {
             exitDownloadSelectionMode()
         }

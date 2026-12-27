@@ -117,10 +117,14 @@ struct DriveFolderView: View {
             ),
             presenting: pendingCacheWarning
         ) { pending in
-            if let recommendedMB = pending.estimate.recommendedCacheSizeMB() {
-                Button("Increase to \(GoogleDriveService.formatCacheSizeMB(recommendedMB)) & Download") {
+            if let recommendedOption = pending.estimate.recommendedCacheSizeOption() {
+                Button(
+                    recommendedOption.isUnlimited
+                        ? "Set to Unlimited & Download"
+                        : "Increase to \(recommendedOption.displayName) & Download"
+                ) {
                     pendingCacheWarning = nil
-                    applyCacheLimitAndDownload(recommendedMB, item: pending.item)
+                    applyCacheLimitAndDownload(recommendedOption, item: pending.item)
                 }
             }
             if pending.estimate.hasMultipleHigherCacheOptions {
@@ -145,9 +149,9 @@ struct DriveFolderView: View {
         .sheet(item: $pendingCacheLimitSelection) { pending in
             CacheLimitPickerSheet(
                 estimate: pending.estimate,
-                currentLimitMB: driveService.maxCacheSizeMB
-            ) { newLimitMB in
-                applyCacheLimitAndDownload(newLimitMB, item: pending.item)
+                currentLimitOption: driveService.maxCacheSizeOption
+            ) { newOption in
+                applyCacheLimitAndDownload(newOption, item: pending.item)
             }
         }
         .withMiniPlayer()
@@ -346,9 +350,9 @@ struct DriveFolderView: View {
         Task { await downloadOffline(item) }
     }
 
-    private func applyCacheLimitAndDownload(_ newLimitMB: Int, item: DriveItem) {
+    private func applyCacheLimitAndDownload(_ newOption: CacheSizeOption, item: DriveItem) {
         let protected: Set<String> = player.currentTrack?.driveFileId.map { [$0] } ?? []
-        driveService.setMaxCacheSizeMB(newLimitMB, protectedFileIDs: protected)
+        driveService.setMaxCacheSizeOption(newOption, protectedFileIDs: protected)
         Task { await downloadOffline(item) }
     }
 

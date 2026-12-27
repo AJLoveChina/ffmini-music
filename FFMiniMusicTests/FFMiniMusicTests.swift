@@ -1330,11 +1330,11 @@ final class FFMiniMusicTests: XCTestCase {
             userDefaults: defaults
         )
 
-        // Default max cache size is 500 MB and persists updates.
-        XCTAssertEqual(service.maxCacheSizeMB, GoogleDriveService.defaultMaxCacheSizeMB)
-        service.setMaxCacheSizeMB(250)
-        XCTAssertEqual(service.maxCacheSizeMB, 250)
-        XCTAssertEqual(defaults.integer(forKey: GoogleDriveService.maxCacheSizeMBDefaultsKey), 250)
+        // Default max cache size is 1000 MB and persists updates under maxCacheSizeOption.
+        XCTAssertEqual(service.maxCacheSizeOption, .mb1000)
+        service.setMaxCacheSizeOption(.mb200)
+        XCTAssertEqual(service.maxCacheSizeOption, .mb200)
+        XCTAssertEqual(defaults.string(forKey: GoogleDriveService.maxCacheSizeOptionDefaultsKey), CacheSizeOption.mb200.rawValue)
 
         let now = Date()
         func seedFile(_ dir: URL, id: String, bytes: Int, secondsAgo: TimeInterval) throws -> URL {
@@ -1454,85 +1454,85 @@ final class FFMiniMusicTests: XCTestCase {
 
     @MainActor
     func testCacheDownloadEstimateHigherLimitRecommendationsAndFormatting() {
-        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(100), "100 MB")
-        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(500), "500 MB")
-        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(1000), "1 GB")
-        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(2000), "2 GB")
-        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(10000), "10 GB")
-        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(20000), "20 GB")
-        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(1500), "1500 MB")
+        XCTAssertEqual(CacheSizeOption.allCases, [.mb200, .mb500, .mb1000, .mb2000, .unlimited])
+        XCTAssertEqual(CacheSizeOption.default, .mb1000)
+        XCTAssertEqual(CacheSizeOption.mb200.displayName, "200 MB")
+        XCTAssertEqual(CacheSizeOption.mb500.displayName, "500 MB")
+        XCTAssertEqual(CacheSizeOption.mb1000.displayName, "1000 MB")
+        XCTAssertEqual(CacheSizeOption.mb1000.menuLabel, "1000 MB (Default)")
+        XCTAssertEqual(CacheSizeOption.mb2000.displayName, "2000 MB")
+        XCTAssertEqual(CacheSizeOption.unlimited.displayName, "Unlimited")
+        XCTAssertNil(CacheSizeOption.unlimited.byteLimit)
 
-        XCTAssertEqual(
-            GoogleDriveService.availableCacheSizeOptionsMB(including: 500),
-            GoogleDriveService.cacheSizeOptionsMB
-        )
-        XCTAssertTrue(GoogleDriveService.availableCacheSizeOptionsMB(including: 750).contains(750))
-
-        // Typical case: 100 MB limit, 95.7 MB used, downloading 83.7 MB (projected 179.4 MB) -> recommends 250 MB.
+        // Typical case: 200 MB limit, 150 MB used, downloading 120 MB (projected 270 MB) -> recommends 500 MB.
         let standardOver = GoogleDriveService.CacheDownloadEstimate(
             trackCount: 24,
-            currentUsedBytes: 95_700_000,
-            estimatedDownloadBytes: 83_700_000,
-            maxCacheBytes: 100_000_000,
+            currentUsedBytes: 150_000_000,
+            estimatedDownloadBytes: 120_000_000,
+            maxCacheBytes: 200_000_000,
             unknownSizeCount: 0
         )
         XCTAssertEqual(
-            standardOver.higherCacheSizeOptionsMB(),
-            [250, 500, 1000, 2000, 5000, 10000, 20000]
+            standardOver.higherCacheSizeOptions(),
+            [.mb500, .mb1000, .mb2000, .unlimited]
         )
-        XCTAssertEqual(standardOver.minimumFittingCacheSizeMB(), 250)
-        XCTAssertEqual(standardOver.recommendedCacheSizeMB(), 250)
+        XCTAssertEqual(standardOver.minimumFittingCacheSizeOption(), .mb500)
+        XCTAssertEqual(standardOver.recommendedCacheSizeOption(), .mb500)
         XCTAssertTrue(standardOver.hasMultipleHigherCacheOptions)
-        XCTAssertFalse(standardOver.fitsWithinCacheLimit(sizeMB: 100))
-        XCTAssertTrue(standardOver.fitsWithinCacheLimit(sizeMB: 250))
+        XCTAssertFalse(standardOver.fitsWithinCacheLimit(option: .mb200))
+        XCTAssertTrue(standardOver.fitsWithinCacheLimit(option: .mb500))
+        XCTAssertTrue(standardOver.fitsWithinCacheLimit(option: .unlimited))
 
-        // Very large batch exceeding even the largest preset falls back to highest preset without falsely claiming it fits.
+        // Very large batch exceeding 2000 MB recommends Unlimited.
         let massiveOver = GoogleDriveService.CacheDownloadEstimate(
             trackCount: 500,
             currentUsedBytes: 200_000_000,
-            estimatedDownloadBytes: 25_000_000_000,
+            estimatedDownloadBytes: 3_000_000_000,
             maxCacheBytes: 500_000_000,
             unknownSizeCount: 0
         )
-        XCTAssertNil(massiveOver.minimumFittingCacheSizeMB())
-        XCTAssertEqual(massiveOver.recommendedCacheSizeMB(), 20000)
-        XCTAssertFalse(massiveOver.fitsWithinCacheLimit(sizeMB: 20000))
+        XCTAssertEqual(massiveOver.minimumFittingCacheSizeOption(), .unlimited)
+        XCTAssertEqual(massiveOver.recommendedCacheSizeOption(), .unlimited)
+        XCTAssertFalse(massiveOver.fitsWithinCacheLimit(option: .mb2000))
+        XCTAssertTrue(massiveOver.fitsWithinCacheLimit(option: .unlimited))
 
-        // At 10 GB limit, only 20 GB is higher (single higher option).
+        // At 2000 MB limit, only Unlimited is higher (single higher option).
         let nearMax = GoogleDriveService.CacheDownloadEstimate(
             trackCount: 20,
-            currentUsedBytes: 9_000_000_000,
-            estimatedDownloadBytes: 2_000_000_000,
-            maxCacheBytes: 10_000_000_000,
+            currentUsedBytes: 1_800_000_000,
+            estimatedDownloadBytes: 500_000_000,
+            maxCacheBytes: 2_000_000_000,
             unknownSizeCount: 0
         )
-        XCTAssertEqual(nearMax.higherCacheSizeOptionsMB(), [20000])
+        XCTAssertEqual(nearMax.higherCacheSizeOptions(), [.unlimited])
         XCTAssertFalse(nearMax.hasMultipleHigherCacheOptions)
-        XCTAssertEqual(nearMax.recommendedCacheSizeMB(), 20000)
+        XCTAssertEqual(nearMax.recommendedCacheSizeOption(), .unlimited)
 
-        // Already at maximum preset (20 GB): no higher preset options.
-        let atMax = GoogleDriveService.CacheDownloadEstimate(
+        // Already Unlimited: never exceeds cache limit and has no higher preset options.
+        let unlimitedEstimate = GoogleDriveService.CacheDownloadEstimate(
             trackCount: 10,
-            currentUsedBytes: 19_000_000_000,
+            currentUsedBytes: 5_000_000_000,
             estimatedDownloadBytes: 2_000_000_000,
-            maxCacheBytes: 20_000_000_000,
+            maxCacheBytes: nil,
             unknownSizeCount: 0
         )
-        XCTAssertTrue(atMax.higherCacheSizeOptionsMB().isEmpty)
-        XCTAssertNil(atMax.recommendedCacheSizeMB())
-        XCTAssertFalse(atMax.hasMultipleHigherCacheOptions)
+        XCTAssertTrue(unlimitedEstimate.isUnlimited)
+        XCTAssertFalse(unlimitedEstimate.exceedsCacheLimit)
+        XCTAssertTrue(unlimitedEstimate.higherCacheSizeOptions().isEmpty)
+        XCTAssertNil(unlimitedEstimate.recommendedCacheSizeOption())
+        XCTAssertFalse(unlimitedEstimate.hasMultipleHigherCacheOptions)
 
         // Unknown file sizes at exact boundary require strictly more than projected bytes.
         let unknownAtBoundary = GoogleDriveService.CacheDownloadEstimate(
             trackCount: 1,
-            currentUsedBytes: 100_000_000,
+            currentUsedBytes: 200_000_000,
             estimatedDownloadBytes: 0,
-            maxCacheBytes: 100_000_000,
+            maxCacheBytes: 200_000_000,
             unknownSizeCount: 1
         )
-        XCTAssertFalse(unknownAtBoundary.fitsWithinCacheLimit(sizeMB: 100))
-        XCTAssertTrue(unknownAtBoundary.fitsWithinCacheLimit(sizeMB: 250))
-        XCTAssertEqual(unknownAtBoundary.recommendedCacheSizeMB(), 250)
+        XCTAssertFalse(unknownAtBoundary.fitsWithinCacheLimit(option: .mb200))
+        XCTAssertTrue(unknownAtBoundary.fitsWithinCacheLimit(option: .mb500))
+        XCTAssertEqual(unknownAtBoundary.recommendedCacheSizeOption(), .mb500)
 
         // AmbientHeaderBackground visual stop defaults match spec.
         XCTAssertEqual(AmbientHeaderBackground.gradientTransitionStop, 0.32, accuracy: 0.001)
@@ -1719,6 +1719,346 @@ final class FFMiniMusicTests: XCTestCase {
             LibraryView.driveAdditionToastMessage(addedCount: 0, skippedDuplicateCount: 2),
             "2 already in library"
         )
+    }
+
+    // MARK: - Sleep Timer Tests
+
+    func testSleepTimerOptionsAndFormatting() {
+        XCTAssertEqual(
+            SleepTimerOption.allCases,
+            [.off, .tenMinutes, .twentyMinutes, .thirtyMinutes, .sixtyMinutes, .ninetyMinutes]
+        )
+        XCTAssertEqual(SleepTimerOption.allCases.map(\.title), [
+            "Off",
+            "10 minutes",
+            "20 minutes",
+            "30 minutes",
+            "60 minutes",
+            "90 minutes"
+        ])
+        XCTAssertEqual(SleepTimerManager.formatRemainingTime(0), "00:00")
+        XCTAssertEqual(SleepTimerManager.formatRemainingTime(0.4), "00:01")
+        XCTAssertEqual(SleepTimerManager.formatRemainingTime(65), "01:05")
+        XCTAssertEqual(SleepTimerManager.formatRemainingTime(600), "10:00")
+        XCTAssertEqual(SleepTimerManager.formatRemainingTime(5400), "90:00")
+    }
+
+    @MainActor
+    func testSleepTimerTimestampCountdownFadeOutAndVolumeRestoration() throws {
+        let suiteName = "ffmini.test.sleeptimer.fade.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var currentDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let controller = MockSleepTimerPlaybackController(isPlaying: true, volume: 1.0)
+        let manager = SleepTimerManager(
+            userDefaults: defaults,
+            now: { currentDate },
+            fadeOutDuration: 3.0
+        )
+        manager.attachPlaybackController(controller)
+        defer { manager.cancel() }
+
+        XCTAssertFalse(manager.isActive)
+        XCTAssertFalse(manager.isCountdownTimerRunning)
+        XCTAssertEqual(manager.selectedOption, .off)
+
+        manager.select(.tenMinutes)
+        XCTAssertTrue(manager.isActive)
+        XCTAssertTrue(manager.isCountdownTimerRunning)
+        XCTAssertEqual(manager.selectedOption, .tenMinutes)
+        XCTAssertEqual(manager.endDate, currentDate.addingTimeInterval(600))
+        XCTAssertEqual(manager.remainingTime, 600, accuracy: 0.001)
+
+        // Advance clock by 4m 15s (simulating background passage of time without drift).
+        currentDate = currentDate.addingTimeInterval(255)
+        manager.evaluateTimer()
+        XCTAssertEqual(manager.remainingTime, 345, accuracy: 0.001)
+        XCTAssertEqual(manager.formattedRemainingTime, "05:45")
+        XCTAssertFalse(manager.isFadingOut)
+
+        // Reach endDate -> starts 3-second volume fade-out.
+        currentDate = currentDate.addingTimeInterval(345)
+        manager.evaluateTimer()
+        XCTAssertFalse(manager.isCountdownTimerRunning)
+        XCTAssertNil(manager.endDate)
+        XCTAssertTrue(manager.isFadingOut)
+        XCTAssertEqual(controller.pauseCount, 0)
+
+        // Halfway through 3-second fade -> volume drops to ~0.5.
+        currentDate = currentDate.addingTimeInterval(1.5)
+        manager.stepFadeOut()
+        XCTAssertEqual(controller.playerVolumeForSleepTimer, 0.5, accuracy: 0.01)
+        XCTAssertEqual(controller.pauseCount, 0)
+
+        // Finish 3-second fade -> hits 0.0, pauses playback, immediately restores volume to 1.0, resets to Off.
+        currentDate = currentDate.addingTimeInterval(1.5)
+        manager.stepFadeOut()
+        XCTAssertEqual(controller.pauseCount, 1)
+        XCTAssertFalse(controller.isPlayingForSleepTimer)
+        XCTAssertEqual(controller.volumeAtLastPause ?? -1, 0.0, accuracy: 0.001)
+        XCTAssertEqual(controller.playerVolumeForSleepTimer, 1.0, accuracy: 0.001)
+        XCTAssertEqual(manager.selectedOption, .off)
+        XCTAssertFalse(manager.isActive)
+        XCTAssertFalse(manager.isFadingOut)
+    }
+
+    @MainActor
+    func testSleepTimerStopAfterCurrentTrackPausesAtTrackEndWithoutAdvancing() async throws {
+        let suiteName = "ffmini.test.sleeptimer.trackend.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-sleeptimer-audio-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let song1URL = tempDir.appendingPathComponent("song1.mp3")
+        let song2URL = tempDir.appendingPathComponent("song2.mp3")
+        try Data([0x49, 0x44, 0x33, 0x03, 0x00]).write(to: song1URL)
+        try Data([0x49, 0x44, 0x33, 0x03, 0x00]).write(to: song2URL)
+
+        let resolver = MockDriveAudioResolver { track, _ in
+            track.driveFileId == "file-1" ? song1URL : song2URL
+        }
+
+        var currentDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let sleepTimer = SleepTimerManager(userDefaults: defaults, now: { currentDate })
+        sleepTimer.stopAfterCurrentTrack = true
+        XCTAssertTrue(defaults.bool(forKey: SleepTimerManager.stopAfterTrackDefaultsKey))
+
+        let player = AudioPlayerService(
+            driveResolver: resolver,
+            userDefaults: defaults,
+            sleepTimer: sleepTimer
+        )
+        defer {
+            sleepTimer.cancel()
+            player.pause()
+        }
+
+        let track1 = Track(id: "gdrive-file-1", title: "Song 1", source: .googleDrive, driveFileId: "file-1", fileExtension: "mp3")
+        let track2 = Track(id: "gdrive-file-2", title: "Song 2", source: .googleDrive, driveFileId: "file-2", fileExtension: "mp3")
+
+        player.play(track: track1, in: [track1, track2])
+        for _ in 0..<40 where !player.isPlaying {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.currentTrack?.id, track1.id)
+
+        sleepTimer.select(.tenMinutes)
+        currentDate = currentDate.addingTimeInterval(600)
+        sleepTimer.evaluateTimer()
+
+        // Does not interrupt the currently playing track; arms pendingStopAfterCurrentTrack.
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertTrue(sleepTimer.pendingStopAfterCurrentTrack)
+        XCTAssertFalse(sleepTimer.isFadingOut)
+        XCTAssertEqual(player.playerVolumeForSleepTimer, 1.0, accuracy: 0.001)
+
+        // When track completes, pauses instead of advancing to track2 and resets sleep timer to Off.
+        player.handleCurrentItemDidPlayToEnd()
+        XCTAssertEqual(player.status, .paused)
+        XCTAssertEqual(player.currentTrack?.id, track1.id)
+        XCTAssertFalse(sleepTimer.pendingStopAfterCurrentTrack)
+        XCTAssertEqual(sleepTimer.selectedOption, .off)
+        XCTAssertFalse(sleepTimer.isActive)
+    }
+
+    @MainActor
+    func testSleepTimerEdgeCasesCancelSwitchPresetAndPausedExpiration() throws {
+        let suiteName = "ffmini.test.sleeptimer.edge.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var currentDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let controller = MockSleepTimerPlaybackController(isPlaying: true, volume: 0.85)
+        let manager = SleepTimerManager(userDefaults: defaults, now: { currentDate }, fadeOutDuration: 3.0)
+        manager.attachPlaybackController(controller)
+        defer { manager.cancel() }
+
+        // 1. Selecting Off mid-fade cancels fade-out and restores pre-fade volume.
+        manager.select(.tenMinutes)
+        currentDate = currentDate.addingTimeInterval(600)
+        manager.evaluateTimer()
+        currentDate = currentDate.addingTimeInterval(1.5)
+        manager.stepFadeOut()
+        XCTAssertTrue(manager.isFadingOut)
+        XCTAssertEqual(controller.playerVolumeForSleepTimer, 0.425, accuracy: 0.01)
+
+        manager.select(.off)
+        XCTAssertFalse(manager.isFadingOut)
+        XCTAssertFalse(manager.isActive)
+        XCTAssertEqual(manager.selectedOption, .off)
+        XCTAssertNil(manager.endDate)
+        XCTAssertEqual(controller.playerVolumeForSleepTimer, 0.85, accuracy: 0.001)
+        XCTAssertEqual(controller.pauseCount, 0)
+
+        // 2. Switching presets clears pendingStopAfterCurrentTrack and recalculates endDate.
+        manager.stopAfterCurrentTrack = true
+        manager.select(.tenMinutes)
+        currentDate = currentDate.addingTimeInterval(600)
+        manager.evaluateTimer()
+        XCTAssertTrue(manager.pendingStopAfterCurrentTrack)
+
+        manager.select(.thirtyMinutes)
+        XCTAssertFalse(manager.pendingStopAfterCurrentTrack)
+        XCTAssertEqual(manager.selectedOption, .thirtyMinutes)
+        XCTAssertEqual(manager.endDate, currentDate.addingTimeInterval(30 * 60))
+
+        // 3. Expiration while already paused clears timer state without altering volume or pausing.
+        controller.isPlayingForSleepTimer = false
+        controller.playerVolumeForSleepTimer = 0.75
+        controller.volumeWriteCount = 0
+        manager.stopAfterCurrentTrack = false
+        currentDate = currentDate.addingTimeInterval(30 * 60)
+        manager.evaluateTimer()
+
+        XCTAssertEqual(manager.selectedOption, .off)
+        XCTAssertNil(manager.endDate)
+        XCTAssertFalse(manager.isFadingOut)
+        XCTAssertFalse(manager.pendingStopAfterCurrentTrack)
+        XCTAssertEqual(controller.pauseCount, 0)
+        XCTAssertEqual(controller.volumeWriteCount, 0)
+        XCTAssertEqual(controller.playerVolumeForSleepTimer, 0.75, accuracy: 0.001)
+    }
+
+    // MARK: - Cache Size Presets, Migration, Unlimited Mode & Disk Safety Guard Tests
+
+    @MainActor
+    func testCacheSizeOptionMigrationAndDefaults() throws {
+        // Legacy MB values map to nearest preset or Unlimited for > 2000 MB.
+        XCTAssertEqual(CacheSizeOption.migrated(fromLegacyMB: 100), .mb200)
+        XCTAssertEqual(CacheSizeOption.migrated(fromLegacyMB: 250), .mb200)
+        XCTAssertEqual(CacheSizeOption.migrated(fromLegacyMB: 500), .mb500)
+        XCTAssertEqual(CacheSizeOption.migrated(fromLegacyMB: 750), .mb1000)
+        XCTAssertEqual(CacheSizeOption.migrated(fromLegacyMB: 1000), .mb1000)
+        XCTAssertEqual(CacheSizeOption.migrated(fromLegacyMB: 2000), .mb2000)
+        XCTAssertEqual(CacheSizeOption.migrated(fromLegacyMB: 5000), .unlimited)
+        XCTAssertEqual(CacheSizeOption.migrated(fromLegacyMB: 20000), .unlimited)
+        XCTAssertEqual(CacheSizeOption.migrated(fromLegacyMB: 0), .mb1000)
+
+        let suiteName = "ffmini.test.cache.migration.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Fresh install defaults to 1000 MB.
+        XCTAssertEqual(GoogleDriveService.loadOrMigrateMaxCacheSizeOption(from: defaults), .mb1000)
+
+        // Returning user with legacy 250 MB migrates to 200 MB.
+        defaults.set(250, forKey: GoogleDriveService.legacyMaxCacheSizeMBDefaultsKey)
+        XCTAssertEqual(GoogleDriveService.loadOrMigrateMaxCacheSizeOption(from: defaults), .mb200)
+        XCTAssertEqual(defaults.string(forKey: GoogleDriveService.maxCacheSizeOptionDefaultsKey), CacheSizeOption.mb200.rawValue)
+
+        // Invalid saved string falls back to 1000 MB default.
+        defaults.set("invalid_value", forKey: GoogleDriveService.maxCacheSizeOptionDefaultsKey)
+        XCTAssertEqual(GoogleDriveService.loadOrMigrateMaxCacheSizeOption(from: defaults), .mb1000)
+
+        // Returning user with legacy 5 GB (5000 MB) migrates to Unlimited.
+        defaults.removeObject(forKey: GoogleDriveService.maxCacheSizeOptionDefaultsKey)
+        defaults.set(5000, forKey: GoogleDriveService.legacyMaxCacheSizeMBDefaultsKey)
+        XCTAssertEqual(GoogleDriveService.loadOrMigrateMaxCacheSizeOption(from: defaults), .unlimited)
+    }
+
+    @MainActor
+    func testUnlimitedModeDiskSpaceSafetyGuardAndBackupExclusion() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-unlimited-guard-\(UUID().uuidString)", isDirectory: true)
+        let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
+        let offlineDir = tempDir.appendingPathComponent("DriveOffline", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: offlineDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "ffmini.test.unlimited.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var simulatedAvailableBytes: Int64 = 5_000_000_000 // 5 GB
+        let service = GoogleDriveService(
+            cacheDirectory: cacheDir,
+            documentsDirectory: tempDir,
+            userDefaults: defaults,
+            availableStorageBytesProvider: { simulatedAvailableBytes }
+        )
+
+        // DriveOffline directory under Documents must be excluded from iCloud backup.
+        let backupValues = try offlineDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(backupValues.isExcludedFromBackup, true)
+
+        // Seed two offline files (oldest 400 B, newest 400 B).
+        let now = Date()
+        let oldFile = offlineDir.appendingPathComponent("old-song.mp3")
+        let newFile = offlineDir.appendingPathComponent("new-song.mp3")
+        try Data(repeating: 0x11, count: 400).write(to: oldFile)
+        try Data(repeating: 0x22, count: 400).write(to: newFile)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-300)], ofItemAtPath: oldFile.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: newFile.path)
+
+        // Unlimited skips standard byte-cap eviction when device has plenty of space.
+        service.setMaxCacheSizeOption(.unlimited)
+        XCTAssertNil(service.maxCacheSizeBytes)
+        XCTAssertEqual(service.totalCacheSizeBytes, 800)
+        XCTAssertFalse(service.isCachingPausedForLowStorage)
+
+        // Storage drops 300 B below 1 GB -> safety guard evicts oldest track (400 B) and succeeds.
+        simulatedAvailableBytes = GoogleDriveService.minimumAvailableStorageBytes - 300
+        try service.enforceDiskSpaceSafetyGuard(protectedFileIDs: ["new-song"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newFile.path))
+        XCTAssertFalse(service.isCachingPausedForLowStorage)
+
+        // Storage drops well below 1 GB with only protected track left -> pauses caching & throws.
+        simulatedAvailableBytes = 500_000_000 // 500 MB
+        XCTAssertThrowsError(try service.enforceDiskSpaceSafetyGuard(protectedFileIDs: ["new-song"])) { error in
+            guard case GoogleDriveService.DriveError.insufficientStorage = error else {
+                XCTFail("Expected DriveError.insufficientStorage, got \(error)")
+                return
+            }
+        }
+        XCTAssertTrue(service.isCachingPausedForLowStorage)
+
+        // Footer copy and low-storage (< 2 GB) threshold helper checks.
+        XCTAssertEqual(
+            SettingsView.storageFooterText(for: .mb1000),
+            "Cached and downloaded Google Drive tracks share this cache limit. When full, the least-recently-played tracks are cleared first."
+        )
+        XCTAssertEqual(
+            SettingsView.storageFooterText(for: .unlimited),
+            "Cached and downloaded Google Drive tracks have no fixed limit. Caching pauses automatically if device storage drops below 1 GB."
+        )
+        XCTAssertTrue(SettingsView.isLowDeviceStorage(1_500_000_000))
+        XCTAssertFalse(SettingsView.isLowDeviceStorage(2_000_000_000))
+    }
+}
+
+@MainActor
+private final class MockSleepTimerPlaybackController: SleepTimerPlaybackControlling {
+    var isPlayingForSleepTimer: Bool
+    var volumeWriteCount = 0
+    private(set) var pauseCount = 0
+    private(set) var volumeAtLastPause: Float?
+
+    private var storedVolume: Float
+    var playerVolumeForSleepTimer: Float {
+        get { storedVolume }
+        set {
+            volumeWriteCount += 1
+            storedVolume = newValue
+        }
+    }
+
+    init(isPlaying: Bool, volume: Float = 1.0) {
+        self.isPlayingForSleepTimer = isPlaying
+        self.storedVolume = volume
+    }
+
+    func pauseForSleepTimer() {
+        pauseCount += 1
+        volumeAtLastPause = storedVolume
+        isPlayingForSleepTimer = false
     }
 }
 

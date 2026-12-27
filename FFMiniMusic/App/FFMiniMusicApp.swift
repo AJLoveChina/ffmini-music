@@ -40,6 +40,7 @@ struct FFMiniMusicApp: App {
                 .environment(googleAuthService)
                 .environment(googleDriveService)
                 .environment(audioPlayerService)
+                .environment(audioPlayerService.sleepTimer)
                 .onOpenURL { url in
                     _ = googleAuthService.handleOpenURL(url)
                 }

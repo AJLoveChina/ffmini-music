@@ -45,6 +45,7 @@ final class AudioPlayerService {
     private(set) var queue = PlaybackQueue()
     private(set) var status: PlaybackStatus = .idle
     let timeline = PlaybackTimeline()
+    let sleepTimer: SleepTimerManager
     var isPresentingNowPlaying: Bool = false {
         didSet {
             guard oldValue != isPresentingNowPlaying else { return }
@@ -108,10 +109,12 @@ final class AudioPlayerService {
     init(
         driveResolver: DriveAudioResolving? = nil,
         userDefaults: UserDefaults = .standard,
+        sleepTimer: SleepTimerManager? = nil,
         onTrackMetadataEnriched: ((Track) -> Void)? = nil
     ) {
         self.driveResolver = driveResolver
         self.userDefaults = userDefaults
+        self.sleepTimer = sleepTimer ?? SleepTimerManager(userDefaults: userDefaults)
         self.onTrackMetadataEnriched = onTrackMetadataEnriched
         self.isAppInForeground = UIApplication.shared.applicationState != .background
 
@@ -120,6 +123,7 @@ final class AudioPlayerService {
         configureSystemNotifications()
         configureLifecycleNotifications()
         configureRemoteCommands()
+        self.sleepTimer.attachPlaybackController(self)
     }
 
     func attachDriveResolver(_ resolver: DriveAudioResolving) {
@@ -215,6 +219,7 @@ final class AudioPlayerService {
     }
 
     func pause() {
+        sleepTimer.handleExternalPlaybackInterruption()
         player.pause()
         if currentTrack != nil {
             status = .paused
@@ -392,6 +397,7 @@ final class AudioPlayerService {
         if inForeground {
             refreshTimelineSnapshot()
             updateTimeObserverState()
+            sleepTimer.refreshRemainingTime()
         } else {
             refreshTimelineSnapshot()
             persistPlaybackState(force: true)
@@ -405,6 +411,7 @@ final class AudioPlayerService {
     // MARK: - Track Loading
 
     private func startCurrentTrack(initialSeekTime: TimeInterval = 0) {
+        sleepTimer.handleExternalPlaybackInterruption()
         loadTask?.cancel()
         loadGeneration &+= 1
         resetSeekTracking()
@@ -703,21 +710,33 @@ final class AudioPlayerService {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                if self.queue.advance(manual: false) != nil {
-                    self.startCurrentTrack()
-                } else {
-                    self.status = .paused
-                    self.timeline.currentTime = 0
-                    self.player.seek(to: .zero)
-                    self.updateTimeObserverState()
-                    self.syncNowPlaying()
-                    self.persistPlaybackState(force: true)
-                    if !self.isAppInForeground {
-                        self.deactivateAudioSessionIfIdle()
-                    }
-                }
+                self?.handleCurrentItemDidPlayToEnd()
             }
+        }
+    }
+
+    func handleCurrentItemDidPlayToEnd() {
+        if sleepTimer.consumeStopOnTrackEnd() {
+            pauseAtTrackEnd()
+            return
+        }
+        if queue.advance(manual: false) != nil {
+            startCurrentTrack()
+        } else {
+            pauseAtTrackEnd()
+        }
+    }
+
+    private func pauseAtTrackEnd() {
+        player.pause()
+        status = .paused
+        timeline.currentTime = 0
+        player.seek(to: .zero)
+        updateTimeObserverState()
+        syncNowPlaying()
+        persistPlaybackState(force: true)
+        if !isAppInForeground {
+            deactivateAudioSessionIfIdle()
         }
     }
 
@@ -924,3 +943,19 @@ final class AudioPlayerService {
         }
     }
 }
+
+extension AudioPlayerService: SleepTimerPlaybackControlling {
+    var isPlayingForSleepTimer: Bool {
+        isPlaying
+    }
+
+    var playerVolumeForSleepTimer: Float {
+        get { player.volume }
+        set { player.volume = newValue }
+    }
+
+    func pauseForSleepTimer() {
+        pause()
+    }
+}
+

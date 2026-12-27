@@ -34,6 +34,8 @@
 		100000260000000000000001 /* Album.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000270000000000000001 /* Album.swift */; };
 		100000300000000000000001 /* DriveFolderPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000310000000000000001 /* DriveFolderPickerView.swift */; };
 		100000310000000000000001 /* DeletedAlbumDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000320000000000000001 /* DeletedAlbumDetailView.swift */; };
+		100000320000000000000001 /* SleepTimerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000330000000000000001 /* SleepTimerManager.swift */; };
+		100000330000000000000001 /* SleepTimerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000340000000000000001 /* SleepTimerView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -75,6 +77,8 @@
 		200000270000000000000001 /* Album.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Album.swift; sourceTree = "<group>"; };
 		200000310000000000000001 /* DriveFolderPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFolderPickerView.swift; sourceTree = "<group>"; };
 		200000320000000000000001 /* DeletedAlbumDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeletedAlbumDetailView.swift; sourceTree = "<group>"; };
+		200000330000000000000001 /* SleepTimerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SleepTimerManager.swift; sourceTree = "<group>"; };
+		200000340000000000000001 /* SleepTimerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SleepTimerView.swift; sourceTree = "<group>"; };
 		200000900000000000000001 /* FFMiniMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FFMiniMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		200000910000000000000001 /* FFMiniMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FFMiniMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -150,6 +154,7 @@
 				200000090000000000000001 /* LocalMusicLibraryService.swift */,
 				200000100000000000000001 /* GoogleAuthService.swift */,
 				200000110000000000000001 /* GoogleDriveService.swift */,
+				200000330000000000000001 /* SleepTimerManager.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -200,6 +205,7 @@
 			children = (
 				200000190000000000000001 /* MiniPlayerBar.swift */,
 				200000200000000000000001 /* NowPlayingView.swift */,
+				200000340000000000000001 /* SleepTimerView.swift */,
 			);
 			path = Player;
 			sourceTree = "<group>";
@@ -377,6 +383,8 @@
 				100000260000000000000001 /* Album.swift in Sources */,
 				100000300000000000000001 /* DriveFolderPickerView.swift in Sources */,
 				100000310000000000000001 /* DeletedAlbumDetailView.swift in Sources */,
+				100000320000000000000001 /* SleepTimerManager.swift in Sources */,
+				100000330000000000000001 /* SleepTimerView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

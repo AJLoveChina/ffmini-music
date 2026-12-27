@@ -7,6 +7,7 @@ struct SettingsView: View {
     @Environment(AudioPlayerService.self) private var player
 
     @State private var usedCacheSize: Int64 = 0
+    @State private var availableStorageBytes: Int64?
     @State private var showClearCacheConfirmation = false
 
     private var appVersionText: String {
@@ -31,21 +32,41 @@ struct SettingsView: View {
         return ""
     }
 
-    private var maxCacheSizeBinding: Binding<Int> {
+    private var maxCacheSizeBinding: Binding<CacheSizeOption> {
         Binding(
-            get: { driveService.maxCacheSizeMB },
-            set: { newMB in
+            get: { driveService.maxCacheSizeOption },
+            set: { newOption in
                 let protected: Set<String> = player.currentTrack?.driveFileId.map { [$0] } ?? []
-                driveService.setMaxCacheSizeMB(newMB, protectedFileIDs: protected)
+                driveService.setMaxCacheSizeOption(newOption, protectedFileIDs: protected)
                 refreshStorageStats()
             }
         )
+    }
+
+    private var cacheUsedValueText: String {
+        if driveService.maxCacheSizeOption.isUnlimited {
+            return formatBytes(usedCacheSize)
+        }
+        return "\(formatBytes(usedCacheSize)) / \(driveService.maxCacheSizeOption.displayName)"
     }
 
     var body: some View {
         NavigationStack {
             List {
                 googleAccountSection
+
+                Section("Playback") {
+                    NavigationLink {
+                        SleepTimerView()
+                            .withMiniPlayer()
+                    } label: {
+                        HStack {
+                            Label("Sleep Timer", systemImage: "moon.zzz")
+                            Spacer()
+                            SleepTimerStatusText(sleepTimer: player.sleepTimer)
+                        }
+                    }
+                }
 
                 Section("Library") {
                     NavigationLink {
@@ -61,14 +82,18 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent(
-                        "Cache Used",
-                        value: "\(formatBytes(usedCacheSize)) / \(GoogleDriveService.formatCacheSizeMB(driveService.maxCacheSizeMB))"
-                    )
+                    LabeledContent("Cache Used", value: cacheUsedValueText)
+
+                    if let availableStorageBytes {
+                        LabeledContent("Available on iPhone") {
+                            Text(GoogleDriveService.formatDeviceStorageBytes(availableStorageBytes))
+                                .foregroundStyle(availableStorageTintColor(for: availableStorageBytes))
+                        }
+                    }
 
                     Picker("Max Cache Size", selection: maxCacheSizeBinding) {
-                        ForEach(GoogleDriveService.availableCacheSizeOptionsMB(including: driveService.maxCacheSizeMB), id: \.self) { sizeMB in
-                            Text(GoogleDriveService.formatCacheSizeMB(sizeMB)).tag(sizeMB)
+                        ForEach(CacheSizeOption.allCases) { option in
+                            Text(option.menuLabel).tag(option)
                         }
                     }
 
@@ -81,7 +106,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Storage")
                 } footer: {
-                    Text("Cached and downloaded Google Drive tracks share this cache limit. When full, the least-recently-played tracks are cleared first.")
+                    Text(Self.storageFooterText(for: driveService.maxCacheSizeOption))
                 }
 
                 Section("About") {
@@ -198,8 +223,30 @@ struct SettingsView: View {
         }
     }
 
+    static func storageFooterText(for option: CacheSizeOption) -> String {
+        if option.isUnlimited {
+            return "Cached and downloaded Google Drive tracks have no fixed limit. Caching pauses automatically if device storage drops below 1 GB."
+        }
+        return "Cached and downloaded Google Drive tracks share this cache limit. When full, the least-recently-played tracks are cleared first."
+    }
+
+    static func isLowDeviceStorage(_ bytes: Int64) -> Bool {
+        bytes < GoogleDriveService.lowStorageWarningThresholdBytes
+    }
+
+    private func availableStorageTintColor(for bytes: Int64) -> Color {
+        if bytes < GoogleDriveService.minimumAvailableStorageBytes {
+            return .red
+        }
+        if Self.isLowDeviceStorage(bytes) {
+            return .orange
+        }
+        return .secondary
+    }
+
     private func refreshStorageStats() {
         usedCacheSize = driveService.totalCacheSizeBytes
+        availableStorageBytes = GoogleDriveService.deviceAvailableStorageBytes()
     }
 
     private func formatBytes(_ bytes: Int64) -> String {
@@ -360,39 +407,39 @@ private struct GoogleAccountAvatarView: View {
 
 struct CacheLimitPickerSheet: View {
     let estimate: GoogleDriveService.CacheDownloadEstimate
-    let currentLimitMB: Int
-    let onApplyAndDownload: (Int) -> Void
+    let currentLimitOption: CacheSizeOption
+    let onApplyAndDownload: (CacheSizeOption) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedMB: Int
+    @State private var selectedOption: CacheSizeOption
 
-    private var higherOptions: [Int] {
-        estimate.higherCacheSizeOptionsMB()
+    private var higherOptions: [CacheSizeOption] {
+        estimate.higherCacheSizeOptions()
     }
 
-    private var minimumFittingMB: Int? {
-        estimate.minimumFittingCacheSizeMB()
+    private var minimumFittingOption: CacheSizeOption? {
+        estimate.minimumFittingCacheSizeOption()
     }
 
     init(
         estimate: GoogleDriveService.CacheDownloadEstimate,
-        currentLimitMB: Int,
-        onApplyAndDownload: @escaping (Int) -> Void
+        currentLimitOption: CacheSizeOption,
+        onApplyAndDownload: @escaping (CacheSizeOption) -> Void
     ) {
         self.estimate = estimate
-        self.currentLimitMB = currentLimitMB
+        self.currentLimitOption = currentLimitOption
         self.onApplyAndDownload = onApplyAndDownload
-        let initialSelection = estimate.recommendedCacheSizeMB()
-            ?? estimate.higherCacheSizeOptionsMB().first
-            ?? currentLimitMB
-        _selectedMB = State(initialValue: initialSelection)
+        let initialSelection = estimate.recommendedCacheSizeOption()
+            ?? estimate.higherCacheSizeOptions().first
+            ?? currentLimitOption
+        _selectedOption = State(initialValue: initialSelection)
     }
 
     var body: some View {
         NavigationStack {
             List {
                 Section("Download Summary") {
-                    LabeledContent("Current Limit", value: GoogleDriveService.formatCacheSizeMB(currentLimitMB))
+                    LabeledContent("Current Limit", value: currentLimitOption.displayName)
                     LabeledContent("Cache Used", value: formatBytes(estimate.currentUsedBytes))
                     LabeledContent("This Download", value: downloadSummaryText)
                     if estimate.estimatedDownloadBytes > 0 {
@@ -401,15 +448,15 @@ struct CacheLimitPickerSheet: View {
                 }
 
                 Section {
-                    ForEach(higherOptions, id: \.self) { sizeMB in
+                    ForEach(higherOptions) { option in
                         Button {
-                            selectedMB = sizeMB
+                            selectedOption = option
                         } label: {
                             HStack(spacing: 12) {
-                                Text(GoogleDriveService.formatCacheSizeMB(sizeMB))
+                                Text(option.menuLabel)
                                     .foregroundStyle(.primary)
 
-                                if sizeMB == minimumFittingMB {
+                                if option == minimumFittingOption {
                                     Text("Recommended")
                                         .font(.caption.weight(.medium))
                                         .foregroundStyle(.secondary)
@@ -420,7 +467,7 @@ struct CacheLimitPickerSheet: View {
 
                                 Spacer()
 
-                                if selectedMB == sizeMB {
+                                if selectedOption == option {
                                     Image(systemName: "checkmark")
                                         .font(.body.weight(.semibold))
                                         .foregroundStyle(Color.accentColor)
@@ -429,7 +476,7 @@ struct CacheLimitPickerSheet: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityAddTraits(selectedMB == sizeMB ? .isSelected : [])
+                        .accessibilityAddTraits(selectedOption == option ? .isSelected : [])
                     }
                 } header: {
                     Text("New Max Cache Size")
@@ -451,11 +498,11 @@ struct CacheLimitPickerSheet: View {
                 VStack(spacing: 0) {
                     Divider()
                     Button {
-                        let chosenMB = selectedMB
+                        let chosen = selectedOption
                         dismiss()
-                        onApplyAndDownload(chosenMB)
+                        onApplyAndDownload(chosen)
                     } label: {
-                        Text("Set to \(GoogleDriveService.formatCacheSizeMB(selectedMB)) & Download")
+                        Text("Set to \(selectedOption.displayName) & Download")
                             .font(.body.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
@@ -484,8 +531,11 @@ struct CacheLimitPickerSheet: View {
     }
 
     private var selectionFooterText: String {
-        let selectedLabel = GoogleDriveService.formatCacheSizeMB(selectedMB)
-        if estimate.fitsWithinCacheLimit(sizeMB: selectedMB) {
+        if selectedOption.isUnlimited {
+            return "Switching to Unlimited removes the fixed cache limit. Caching still pauses automatically if device storage drops below 1 GB."
+        }
+        let selectedLabel = selectedOption.displayName
+        if estimate.fitsWithinCacheLimit(option: selectedOption) {
             return "Increasing the limit to \(selectedLabel) gives enough room for this download without removing older cached tracks."
         }
         return "The projected cache size still exceeds \(selectedLabel), so older cached tracks may be removed automatically during download."
