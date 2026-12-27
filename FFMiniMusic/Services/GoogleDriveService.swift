@@ -1855,7 +1855,7 @@ final class GoogleDriveService: DriveAudioResolving {
             case .invalidResponse:
                 return "Received an unexpected response from Google Drive."
             case .insufficientStorage:
-                return "Caching is paused because device storage is below 1 GB. Free up space on your iPhone to continue."
+                return "Caching is paused because device storage is below 1 GB. Free up space on your device to continue."
             case .apiError(_, let message):
                 return message
             }

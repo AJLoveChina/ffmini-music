@@ -291,187 +291,32 @@ a:hover {
   gap: 6px;
 }
 
-/* iPhone Mockup */
+/* iPhone Screenshot Showcase Card */
 .phone-stage {
   display: flex;
   justify-content: center;
 }
 
 .phone {
-  width: 310px;
-  border-radius: 46px;
-  background: var(--bg-elevated);
-  border: 7px solid #18181b;
+  width: 280px;
+  max-width: 100%;
+  border-radius: 26px;
+  background: #f6f5f9;
+  border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-phone);
   overflow: hidden;
-  display: flex;
-  flex-direction: column;
+  line-height: 0;
 }
 
-@media (prefers-color-scheme: dark) {
-  .phone {
-    border-color: #27272f;
-  }
+.phone--compact {
+  width: 248px;
+  border-radius: 22px;
 }
 
-.phone__notch {
-  width: 96px;
-  height: 22px;
-  background: #09090b;
-  border-radius: 999px;
-  margin: 10px auto 6px;
-}
-
-.phone__screen {
-  padding: 10px 16px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.phone__header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.phone__heading {
-  font-size: 1.35rem;
-  font-weight: 800;
-  letter-spacing: -0.03em;
-}
-
-.phone__badge {
-  font-size: 0.72rem;
-  font-weight: 600;
-  padding: 4px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.phone__chips {
-  display: flex;
-  gap: 6px;
-}
-
-.phone__chip {
-  font-size: 0.72rem;
-  font-weight: 600;
-  padding: 5px 10px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-}
-
-.phone__chip--active {
-  background: var(--accent);
-  color: #ffffff;
-}
-
-.track-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.track-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px;
-  border-radius: 12px;
-  background: var(--bg-subtle);
-}
-
-.track-row--playing {
-  background: var(--accent-soft);
-}
-
-.track-art {
-  width: 38px;
-  height: 38px;
-  border-radius: 9px;
-  flex-shrink: 0;
-  display: grid;
-  place-items: center;
-  font-size: 1rem;
-  font-weight: 700;
-  color: #ffffff;
-}
-
-.track-art--1 { background: linear-gradient(135deg, #f53f6b, #ff8a5b); }
-.track-art--2 { background: linear-gradient(135deg, #4f46e5, #06b6d4); }
-.track-art--3 { background: linear-gradient(135deg, #0ea5e9, #10b981); }
-.track-art--4 { background: linear-gradient(135deg, #8b5cf6, #ec4899); }
-
-.track-info {
-  min-width: 0;
-  flex: 1;
-}
-
-.track-title {
-  font-size: 0.84rem;
-  font-weight: 650;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.track-sub {
-  font-size: 0.71rem;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.track-tag {
-  font-size: 0.65rem;
-  font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  border: 1px solid var(--border);
-}
-
-.mini-player {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 11px;
-  border-radius: 16px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-md);
-}
-
-.mini-player__btn {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--accent);
-  color: #ffffff;
-  display: grid;
-  place-items: center;
-  font-size: 0.7rem;
-  flex-shrink: 0;
-}
-
-.phone__tabs {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  padding: 8px 10px 10px;
-  border-top: 1px solid var(--border);
-  text-align: center;
-  font-size: 0.68rem;
-  font-weight: 600;
-  color: var(--text-tertiary);
-}
-
-.phone__tab--active {
-  color: var(--accent);
+.phone__screenshot {
+  display: block;
+  width: 100%;
+  height: auto;
 }
 
 /* Sections */
@@ -572,10 +417,10 @@ a:hover {
 /* Privacy Highlight Banner */
 .privacy-banner {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) auto;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
   align-items: center;
-  gap: 28px;
-  padding: 36px;
+  gap: 40px;
+  padding: 44px;
   border-radius: var(--radius-lg);
   background: linear-gradient(135deg, var(--bg-elevated) 0%, var(--accent-soft) 100%);
   border: 1px solid var(--border-strong);
@@ -583,16 +428,21 @@ a:hover {
 }
 
 .privacy-banner__title {
-  margin: 0 0 10px;
-  font-size: clamp(1.4rem, 2.5vw, 1.85rem);
+  margin: 0 0 14px;
+  font-size: clamp(1.5rem, 2.6vw, 2rem);
   font-weight: 800;
+  line-height: 1.15;
   letter-spacing: -0.025em;
 }
 
 .privacy-banner__text {
   margin: 0;
   color: var(--text-secondary);
-  max-width: 620px;
+  max-width: 560px;
+}
+
+.privacy-banner__actions {
+  margin-top: 24px;
 }
 
 /* Format Pills */
@@ -773,6 +623,12 @@ a:hover {
 
 .site-footer__links a:hover {
   color: var(--text);
+}
+
+.site-footer__legal {
+  margin-top: 12px;
+  font-size: 0.8rem;
+  color: var(--text-tertiary);
 }
 
 /* Responsive */

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FFMini Music — Native iOS Music Player for Local Files, Apple Music &amp; Google Drive</title>
-  <meta name="description" content="FFMini Music is a 100% native SwiftUI iOS music player for local audio files, your synced Apple Music library, and Google Drive — with zero backend servers and complete privacy.">
+  <title>FFMini Music — Native iOS Music Player for Local Files &amp; Google Drive</title>
+  <meta name="description" content="FFMini Music is a 100% native SwiftUI iOS music player for local audio files and Google Drive — with zero backend servers and complete privacy.">
   <meta name="theme-color" content="#f53f6b">
   <link rel="canonical" href="https://music.ffmini.com/">
   <link rel="icon" type="image/png" href="/assets/app-icon.png">
@@ -13,10 +13,10 @@
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://music.ffmini.com/">
   <meta property="og:title" content="FFMini Music — Native iOS Music Player">
-  <meta property="og:description" content="Play your local audio files, synced Apple Music library, and Google Drive music in one fast, private native iOS app. No backend server required.">
+  <meta property="og:description" content="Play your local audio files and Google Drive music in one fast, private native iOS app. No backend server required.">
   <meta property="og:image" content="https://music.ffmini.com/assets/app-icon.png">
 
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles.css?v=2">
 </head>
 <body>
   <header class="site-header">
@@ -46,7 +46,7 @@
           </div>
           <h1 class="hero__title">Your entire music collection, played privately on iPhone.</h1>
           <p class="hero__subtitle">
-            FFMini Music is a fast, 100% native iOS music player that brings together your local audio files, synced Apple Music library, and Google Drive tracks — directly on your device with zero servers and zero tracking.
+            FFMini Music is a fast, 100% native iOS music player that works with your local audio files and Google Drive™ tracks — directly on your device with zero servers and zero tracking.
           </p>
           <div class="hero__actions">
             <a class="btn btn--primary" href="#features">Explore Features</a>
@@ -59,67 +59,17 @@
           </div>
         </div>
 
-        <div class="phone-stage" aria-hidden="true">
+        <div class="phone-stage">
           <div class="phone">
-            <div class="phone__notch"></div>
-            <div class="phone__screen">
-              <div class="phone__header">
-                <div class="phone__heading">Library</div>
-                <div class="phone__badge">On-Device</div>
-              </div>
-              <div class="phone__chips">
-                <span class="phone__chip phone__chip--active">All Songs</span>
-                <span class="phone__chip">Local</span>
-                <span class="phone__chip">Drive</span>
-              </div>
-              <div class="track-list">
-                <div class="track-row track-row--playing">
-                  <div class="track-art track-art--1">♪</div>
-                  <div class="track-info">
-                    <div class="track-title">Midnight City (Lossless)</div>
-                    <div class="track-sub">Google Drive · Cached Offline</div>
-                  </div>
-                  <span class="track-tag">FLAC</span>
-                </div>
-                <div class="track-row">
-                  <div class="track-art track-art--2">♫</div>
-                  <div class="track-info">
-                    <div class="track-title">Ocean Breeze Acoustic</div>
-                    <div class="track-sub">Local Files · iOS Files App</div>
-                  </div>
-                  <span class="track-tag">M4A</span>
-                </div>
-                <div class="track-row">
-                  <div class="track-art track-art--3">♬</div>
-                  <div class="track-info">
-                    <div class="track-title">Evening Piano Suite</div>
-                    <div class="track-sub">Apple Music · Synced Library</div>
-                  </div>
-                  <span class="track-tag">AAC</span>
-                </div>
-                <div class="track-row">
-                  <div class="track-art track-art--4">♩</div>
-                  <div class="track-info">
-                    <div class="track-title">Studio Master Session 04</div>
-                    <div class="track-sub">Google Drive · Streaming</div>
-                  </div>
-                  <span class="track-tag">WAV</span>
-                </div>
-              </div>
-              <div class="mini-player">
-                <div class="track-art track-art--1" style="width:32px;height:32px;border-radius:8px;font-size:0.85rem;">♪</div>
-                <div class="track-info">
-                  <div class="track-title">Midnight City (Lossless)</div>
-                  <div class="track-sub">01:42 / 04:03</div>
-                </div>
-                <div class="mini-player__btn">▶</div>
-              </div>
-            </div>
-            <div class="phone__tabs">
-              <div class="phone__tab--active">Library</div>
-              <div>Albums</div>
-              <div>Settings</div>
-            </div>
+            <img
+              class="phone__screenshot"
+              src="/screenshots/ffmini-music-home.png"
+              alt="FFMini Music Library screen on iPhone showing cached songs, search bar, and floating mini-player"
+              width="280"
+              height="606"
+              decoding="async"
+              fetchpriority="high"
+            >
           </div>
         </div>
       </div>
@@ -153,15 +103,12 @@
           <article class="card">
             <div class="card__icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="3" width="18" height="18" rx="4"/>
-                <path d="M9 15V8l6-1v7"/>
-                <circle cx="7.5" cy="15.5" r="1.5"/>
-                <circle cx="13.5" cy="14.5" r="1.5"/>
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
               </svg>
             </div>
-            <h3 class="card__title">Apple Music Library</h3>
+            <h3 class="card__title">Sleep Timer &amp; CarPlay</h3>
             <p class="card__body">
-              Pick or scan your non-DRM synced songs from the device Media Library so your synced collection lives alongside your local and cloud tracks.
+              Set a playback sleep timer with quick presets or end-of-track stop, and control your music safely from CarPlay while driving.
             </p>
           </article>
 
@@ -233,15 +180,28 @@
     <section id="google-drive" class="section">
       <div class="container">
         <div class="privacy-banner">
-          <div>
+          <div class="privacy-banner__content">
             <div class="section__eyebrow">Privacy-First Google Drive Integration</div>
             <h2 class="privacy-banner__title">Only the audio files you explicitly pick. Never your whole Drive.</h2>
             <p class="privacy-banner__text">
-              FFMini Music authenticates directly on your iPhone using Google Sign-In (OAuth 2.0 + PKCE) and requests only the minimal per-file <strong>drive.file</strong> scope via Google Picker. Your OAuth credentials never touch a third-party server, and you can sign out anytime in Settings or revoke access from your Google Account.
+              FFMini Music authenticates directly on your iPhone using Google Sign-In (OAuth 2.0 + PKCE) and requests only the minimal per-file <strong>drive.file</strong> scope via Google Picker. Your OAuth credentials never touch a third-party server, and you can manage cache limits, clear storage, or sign out anytime in Settings.
             </p>
+            <div class="privacy-banner__actions">
+              <a class="btn btn--primary" href="/privacy">Read Privacy Policy</a>
+            </div>
           </div>
-          <div>
-            <a class="btn btn--primary" href="/privacy">Read Privacy Policy</a>
+          <div class="phone-stage">
+            <div class="phone phone--compact">
+              <img
+                class="phone__screenshot"
+                src="/screenshots/ffmini-music-settings.png"
+                alt="FFMini Music Settings screen showing connected Google Drive account, Sleep Timer, Deleted Tracks, and cache storage controls"
+                width="248"
+                height="537"
+                loading="lazy"
+                decoding="async"
+              >
+            </div>
           </div>
         </div>
       </div>
@@ -256,6 +216,9 @@
         <a href="/privacy">Privacy Policy</a>
         <a href="https://github.com/AJLoveChina/ffmini-music" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
+    </div>
+    <div class="container site-footer__legal">
+      Google Drive is a trademark of Google LLC. Use of this trademark is subject to Google Permissions.
     </div>
   </footer>
 </body>

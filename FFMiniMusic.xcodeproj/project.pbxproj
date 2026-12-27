@@ -39,6 +39,7 @@
 		100000340000000000000001 /* AppContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000350000000000000001 /* AppContainer.swift */; };
 		100000350000000000000001 /* CarPlayPlaybackController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000360000000000000001 /* CarPlayPlaybackController.swift */; };
 		100000360000000000000001 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000370000000000000001 /* CarPlaySceneDelegate.swift */; };
+		100000370000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 200000390000000000000001 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -86,6 +87,7 @@
 		200000360000000000000001 /* CarPlayPlaybackController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlayPlaybackController.swift; sourceTree = "<group>"; };
 		200000370000000000000001 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
 		200000380000000000000001 /* FFMiniMusic.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = FFMiniMusic.entitlements; sourceTree = "<group>"; };
+		200000390000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		200000900000000000000001 /* FFMiniMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FFMiniMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		200000910000000000000001 /* FFMiniMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FFMiniMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -242,6 +244,7 @@
 				200000220000000000000001 /* Assets.xcassets */,
 				200000380000000000000001 /* FFMiniMusic.entitlements */,
 				200000230000000000000001 /* Info.plist */,
+				200000390000000000000001 /* PrivacyInfo.xcprivacy */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -362,6 +365,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				100000220000000000000001 /* Assets.xcassets in Resources */,
+				100000370000000000000001 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -499,7 +503,7 @@
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Debug;
 		};
@@ -529,7 +533,7 @@
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
 		};
@@ -547,7 +551,7 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/FFMiniMusic.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/FFMiniMusic";
 			};
 			name = Debug;
@@ -566,7 +570,7 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/FFMiniMusic.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/FFMiniMusic";
 			};
 			name = Release;

@@ -23,8 +23,6 @@ private struct LibraryCatalogSnapshot {
     let allTracksCount: Int
     let filteredTracks: [Track]
     let filterCounts: [LibraryFilter: Int]
-    let filteredCachedDriveCount: Int
-    let totalFilteredDuration: TimeInterval
     let hasAnyDriveTracks: Bool
     let downloadableDriveTracks: [Track]
 
@@ -32,8 +30,6 @@ private struct LibraryCatalogSnapshot {
         allTracksCount: 0,
         filteredTracks: [],
         filterCounts: [.all: 0, .local: 0, .googleDrive: 0, .driveOffline: 0],
-        filteredCachedDriveCount: 0,
-        totalFilteredDuration: 0,
         hasAnyDriveTracks: false,
         downloadableDriveTracks: []
     )
@@ -287,11 +283,9 @@ struct LibraryView: View {
         var localCount = 0
         var driveCount = 0
         var driveOfflineCount = 0
-        var filteredCachedDriveCount = 0
         var filtered: [Track] = []
         filtered.reserveCapacity(all.count)
         var downloadable: [Track] = []
-        var totalDuration: TimeInterval = 0
 
         let query = trimmedSearchQuery
         let hasQuery = !query.isEmpty
@@ -339,12 +333,6 @@ struct LibraryView: View {
             }
 
             filtered.append(track)
-            if isDriveOffline {
-                filteredCachedDriveCount += 1
-            }
-            if track.duration > 0 {
-                totalDuration += track.duration
-            }
             if isDrive && !isDriveOffline {
                 downloadable.append(track)
             }
@@ -359,8 +347,6 @@ struct LibraryView: View {
                 .googleDrive: driveCount,
                 .driveOffline: driveOfflineCount
             ],
-            filteredCachedDriveCount: filteredCachedDriveCount,
-            totalFilteredDuration: totalDuration,
             hasAnyDriveTracks: driveCount > 0,
             downloadableDriveTracks: downloadable
         )
@@ -535,13 +521,6 @@ struct LibraryView: View {
                         .listRowBackground(Color.clear)
                 }
 
-                if !filteredTracks.isEmpty && !isSearchingLibrary && !isSelectingForDownload {
-                    libraryStatsRow
-                        .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 6, trailing: 18))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                }
-
                 if filteredTracks.isEmpty {
                     Group {
                         if isSearchingLibrary {
@@ -685,24 +664,6 @@ struct LibraryView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(bannerSurfaceColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private var libraryStatsRow: some View {
-        HStack(spacing: 6) {
-            Text("\(filteredTracks.count) \(filteredTracks.count == 1 ? "Song" : "Songs")")
-            if catalogSnapshot.hasAnyDriveTracks && selectedFilter != .local {
-                Text("·")
-                Text("\(catalogSnapshot.filteredCachedDriveCount) Cached")
-            }
-            if catalogSnapshot.totalFilteredDuration > 0 {
-                Text("·")
-                Text(Track.formatTime(catalogSnapshot.totalFilteredDuration))
-                    .monospacedDigit()
-            }
-            Spacer()
-        }
-        .font(.caption.weight(.medium))
-        .foregroundStyle(.secondary)
     }
 
     private func successToastBanner(message: String) -> some View {

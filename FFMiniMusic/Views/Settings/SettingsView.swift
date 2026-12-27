@@ -85,7 +85,7 @@ struct SettingsView: View {
                     LabeledContent("Cache Used", value: cacheUsedValueText)
 
                     if let availableStorageBytes {
-                        LabeledContent("Available on iPhone") {
+                        LabeledContent("Available Storage") {
                             Text(GoogleDriveService.formatDeviceStorageBytes(availableStorageBytes))
                                 .foregroundStyle(availableStorageTintColor(for: availableStorageBytes))
                         }
@@ -109,10 +109,26 @@ struct SettingsView: View {
                     Text(Self.storageFooterText(for: driveService.maxCacheSizeOption))
                 }
 
-                Section("About") {
+                Section {
                     LabeledContent("App", value: "FFMini Music")
                     LabeledContent("Version", value: appVersionText)
                     LabeledContent("Supported Audio", value: "MP3, M4A, AAC, FLAC, WAV, AIFF")
+                    if let privacyURL = URL(string: "https://music.ffmini.com/privacy") {
+                        Link(destination: privacyURL) {
+                            HStack {
+                                Text("Privacy Policy")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "arrow.up.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("About")
+                } footer: {
+                    Text("Google Drive is a trademark of Google LLC. Use of this trademark is subject to Google Permissions.")
                 }
             }
             .navigationTitle("Settings")
