@@ -76,6 +76,7 @@ final class NowPlayingManager {
     ) {
         guard let track else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().playbackState = .stopped
             return
         }
 
@@ -97,6 +98,7 @@ final class NowPlayingManager {
         }
 
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
     }
 
     private func loadArtwork(for track: Track) -> MPMediaItemArtwork? {

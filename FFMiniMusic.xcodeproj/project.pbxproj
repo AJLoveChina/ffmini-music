@@ -36,6 +36,9 @@
 		100000310000000000000001 /* DeletedAlbumDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000320000000000000001 /* DeletedAlbumDetailView.swift */; };
 		100000320000000000000001 /* SleepTimerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000330000000000000001 /* SleepTimerManager.swift */; };
 		100000330000000000000001 /* SleepTimerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000340000000000000001 /* SleepTimerView.swift */; };
+		100000340000000000000001 /* AppContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000350000000000000001 /* AppContainer.swift */; };
+		100000350000000000000001 /* CarPlayPlaybackController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000360000000000000001 /* CarPlayPlaybackController.swift */; };
+		100000360000000000000001 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000370000000000000001 /* CarPlaySceneDelegate.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -79,6 +82,10 @@
 		200000320000000000000001 /* DeletedAlbumDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeletedAlbumDetailView.swift; sourceTree = "<group>"; };
 		200000330000000000000001 /* SleepTimerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SleepTimerManager.swift; sourceTree = "<group>"; };
 		200000340000000000000001 /* SleepTimerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SleepTimerView.swift; sourceTree = "<group>"; };
+		200000350000000000000001 /* AppContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppContainer.swift; sourceTree = "<group>"; };
+		200000360000000000000001 /* CarPlayPlaybackController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlayPlaybackController.swift; sourceTree = "<group>"; };
+		200000370000000000000001 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
+		200000380000000000000001 /* FFMiniMusic.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = FFMiniMusic.entitlements; sourceTree = "<group>"; };
 		200000900000000000000001 /* FFMiniMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FFMiniMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		200000910000000000000001 /* FFMiniMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FFMiniMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -116,6 +123,7 @@
 			isa = PBXGroup;
 			children = (
 				350000030000000000000001 /* App */,
+				350000150000000000000001 /* CarPlay */,
 				350000040000000000000001 /* Models */,
 				350000050000000000000001 /* Services */,
 				350000060000000000000001 /* Views */,
@@ -130,8 +138,18 @@
 			children = (
 				200000010000000000000001 /* FFMiniMusicApp.swift */,
 				200000020000000000000001 /* AppConfig.swift */,
+				200000350000000000000001 /* AppContainer.swift */,
 			);
 			path = App;
+			sourceTree = "<group>";
+		};
+		350000150000000000000001 /* CarPlay */ = {
+			isa = PBXGroup;
+			children = (
+				200000360000000000000001 /* CarPlayPlaybackController.swift */,
+				200000370000000000000001 /* CarPlaySceneDelegate.swift */,
+			);
+			path = CarPlay;
 			sourceTree = "<group>";
 		};
 		350000040000000000000001 /* Models */ = {
@@ -222,6 +240,7 @@
 			isa = PBXGroup;
 			children = (
 				200000220000000000000001 /* Assets.xcassets */,
+				200000380000000000000001 /* FFMiniMusic.entitlements */,
 				200000230000000000000001 /* Info.plist */,
 			);
 			path = Resources;
@@ -385,6 +404,9 @@
 				100000310000000000000001 /* DeletedAlbumDetailView.swift in Sources */,
 				100000320000000000000001 /* SleepTimerManager.swift in Sources */,
 				100000330000000000000001 /* SleepTimerView.swift in Sources */,
+				100000340000000000000001 /* AppContainer.swift in Sources */,
+				100000350000000000000001 /* CarPlayPlaybackController.swift in Sources */,
+				100000360000000000000001 /* CarPlaySceneDelegate.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -457,6 +479,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = FFMiniMusic/Resources/FFMiniMusic.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_ASSET_PATHS = "";
@@ -486,6 +509,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = FFMiniMusic/Resources/FFMiniMusic.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_ASSET_PATHS = "";

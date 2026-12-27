@@ -8,29 +8,11 @@ struct FFMiniMusicApp: App {
     @State private var audioPlayerService: AudioPlayerService
 
     init() {
-        let library = LocalMusicLibraryService()
-        let auth = GoogleAuthService()
-        let drive = GoogleDriveService(libraryService: library)
-        let player = AudioPlayerService(driveResolver: drive) { updatedTrack in
-            library.updateTrackMetadata(updatedTrack)
-        }
-
-        auth.onUserChanged = { user in
-            drive.updateAuthorizer(from: user)
-        }
-
-        let initialTracks = LibraryTrackCatalog.combinedTracks(
-            localTracks: library.tracks,
-            driveAlbums: drive.driveAlbums,
-            deletedTrackIDs: library.deletedTrackIDs,
-            offlinePathProvider: { drive.offlineRelativePath(forFileID: $0) }
-        )
-        player.restoreLastPlaybackState(from: initialTracks)
-
-        _libraryService = State(initialValue: library)
-        _googleAuthService = State(initialValue: auth)
-        _googleDriveService = State(initialValue: drive)
-        _audioPlayerService = State(initialValue: player)
+        let container = AppContainer.shared
+        _libraryService = State(initialValue: container.libraryService)
+        _googleAuthService = State(initialValue: container.googleAuthService)
+        _googleDriveService = State(initialValue: container.googleDriveService)
+        _audioPlayerService = State(initialValue: container.audioPlayerService)
     }
 
     var body: some Scene {
