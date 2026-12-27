@@ -461,13 +461,13 @@ struct LibraryView: View {
             Button {
                 isShowingFileImporter = true
             } label: {
-                Label("Add from Local Files", systemImage: "folder.badge.plus")
+                Label("From Local Files", systemImage: TrackSource.localFile.systemImage)
             }
 
             Button {
                 openDrivePicker()
             } label: {
-                Label("Add from Google Drive", systemImage: "externaldrive.fill.badge.icloud")
+                Label("From Google Drive", systemImage: TrackSource.googleDrive.systemImage)
             }
         } label: {
             Image(systemName: "plus")
@@ -488,7 +488,7 @@ struct LibraryView: View {
                 Button {
                     isShowingFileImporter = true
                 } label: {
-                    Label("Add from Local Files", systemImage: "folder.badge.plus")
+                    Label("From Local Files", systemImage: TrackSource.localFile.systemImage)
                         .font(.body.weight(.semibold))
                         .frame(width: 240, height: 28)
                 }
@@ -499,7 +499,7 @@ struct LibraryView: View {
                 Button {
                     openDrivePicker()
                 } label: {
-                    Label("Add from Google Drive", systemImage: "externaldrive.fill.badge.icloud")
+                    Label("From Google Drive", systemImage: TrackSource.googleDrive.systemImage)
                         .font(.body.weight(.semibold))
                         .frame(width: 240, height: 28)
                 }
