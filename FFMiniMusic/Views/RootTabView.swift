@@ -3,6 +3,10 @@ import SwiftUI
 enum AppTab: Hashable {
     case library
     case settings
+
+    var showsMiniPlayer: Bool {
+        self == .library
+    }
 }
 
 private struct MiniPlayerHostActiveKey: EnvironmentKey {
@@ -26,7 +30,7 @@ struct RootTabView: View {
 
         TabView(selection: $selectedTab) {
             LibraryView()
-                .environment(\.isMiniPlayerHostActive, selectedTab == .library)
+                .environment(\.isMiniPlayerHostActive, selectedTab.showsMiniPlayer)
                 .tabItem {
                     Image(systemName: "music.note.list")
                         .accessibilityLabel("Library")
@@ -34,7 +38,7 @@ struct RootTabView: View {
                 .tag(AppTab.library)
 
             SettingsView()
-                .environment(\.isMiniPlayerHostActive, selectedTab == .settings)
+                .environment(\.isMiniPlayerHostActive, false)
                 .tabItem {
                     Image(systemName: "gearshape")
                         .accessibilityLabel("Settings")

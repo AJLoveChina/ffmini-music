@@ -276,25 +276,61 @@ final class LocalMusicLibraryService {
         driveItem: DriveItem? = nil,
         sourceDriveAlbumID: String? = nil
     ) {
-        guard !deletedTrackIDs.contains(track.id) else { return }
+        moveToDeleted([(track: track, driveItem: driveItem, sourceDriveAlbumID: sourceDriveAlbumID)])
+    }
 
-        let existingLocalIndex = tracks.firstIndex(where: { $0.id == track.id })
-        let storedTrack = existingLocalIndex.map { tracks[$0] } ?? track
-        let wasInLocalLibrary = existingLocalIndex != nil
+    /// Moves multiple tracks into the Deleted album in a single persistence pass without
+    /// deleting underlying files from disk or Google Drive.
+    func moveToDeleted(
+        _ entries: [(track: Track, driveItem: DriveItem?, sourceDriveAlbumID: String?)]
+    ) {
+        guard !entries.isEmpty else { return }
 
-        if let idx = existingLocalIndex {
-            tracks.remove(at: idx)
+        var localTracksByID: [String: Track] = [:]
+        localTracksByID.reserveCapacity(tracks.count)
+        for track in tracks {
+            localTracksByID[track.id] = track
+        }
+
+        var removedLocalIDs = Set<String>()
+        var newlyAddedDeletedIDs = Set<String>()
+        var newDeletedEntries: [DeletedTrack] = []
+        newDeletedEntries.reserveCapacity(entries.count)
+        let now = Date()
+
+        for item in entries {
+            let trackID = item.track.id
+            guard !deletedTrackIDs.contains(trackID),
+                  newlyAddedDeletedIDs.insert(trackID).inserted else {
+                continue
+            }
+
+            let existingLocal = localTracksByID[trackID]
+            let storedTrack = existingLocal ?? item.track
+            let wasInLocalLibrary = existingLocal != nil
+            if wasInLocalLibrary {
+                removedLocalIDs.insert(trackID)
+            }
+
+            newDeletedEntries.append(
+                DeletedTrack(
+                    track: storedTrack,
+                    deletedAt: now,
+                    driveItem: item.driveItem,
+                    sourceDriveAlbumID: item.sourceDriveAlbumID,
+                    wasInLocalLibrary: wasInLocalLibrary
+                )
+            )
+        }
+
+        guard !newDeletedEntries.isEmpty else { return }
+
+        if !removedLocalIDs.isEmpty {
+            tracks.removeAll { removedLocalIDs.contains($0.id) }
             saveTracks()
         }
 
-        let entry = DeletedTrack(
-            track: storedTrack,
-            deletedAt: Date(),
-            driveItem: driveItem,
-            sourceDriveAlbumID: sourceDriveAlbumID,
-            wasInLocalLibrary: wasInLocalLibrary
-        )
-        deletedTracks.insert(entry, at: 0)
+        deletedTracks.insert(contentsOf: newDeletedEntries, at: 0)
         rebuildDeletedIndexes()
         saveDeletedTracks()
     }

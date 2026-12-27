@@ -131,7 +131,6 @@ struct DeletedAlbumDetailView: View {
         } message: { entry in
             Text(singleDeleteDialogMessage(for: entry))
         }
-        .withMiniPlayer()
     }
 
     // MARK: - Header

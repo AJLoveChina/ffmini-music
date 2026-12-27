@@ -1577,6 +1577,39 @@ final class GoogleDriveService: DriveAudioResolving {
         refreshStorageIndexes()
     }
 
+    /// Clears cached and downloaded offline local copies for the specified Google Drive file IDs.
+    /// Keeps all Drive tracks in the Library (they can still be streamed) and never touches Google Drive.
+    /// Returns the number of Drive files that had cached or offline data removed.
+    @discardableResult
+    func clearCache(forFileIDs fileIds: Set<String>) -> Int {
+        guard !fileIds.isEmpty else { return 0 }
+        var clearedCount = 0
+
+        for fileId in fileIds {
+            var didClear = false
+            if let cachedURL = existingFileURL(forFileID: fileId, in: cacheDirectory) {
+                try? fileManager.removeItem(at: cachedURL)
+                didClear = true
+            }
+            if let offlineURL = existingFileURL(forFileID: fileId, in: offlineDirectory) {
+                try? fileManager.removeItem(at: offlineURL)
+                libraryService?.removeOfflineDriveTrack(driveFileId: fileId)
+                didClear = true
+            }
+            if didClear {
+                clearedCount += 1
+            }
+        }
+
+        if let available = availableStorageBytesProvider() {
+            isCachingPausedForLowStorage = available < Self.minimumAvailableStorageBytes
+        } else {
+            isCachingPausedForLowStorage = false
+        }
+        refreshStorageIndexes()
+        return clearedCount
+    }
+
     /// Clears both temporary playback cache and downloaded offline Drive tracks.
     /// Keeps all Drive tracks in the Library (they can still be streamed) and never touches Google Drive.
     func clearAllCache() {

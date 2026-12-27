@@ -40,6 +40,7 @@
 		100000350000000000000001 /* CarPlayPlaybackController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000360000000000000001 /* CarPlayPlaybackController.swift */; };
 		100000360000000000000001 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000370000000000000001 /* CarPlaySceneDelegate.swift */; };
 		100000370000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 200000390000000000000001 /* PrivacyInfo.xcprivacy */; };
+		100000380000000000000001 /* ManageTracksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000400000000000000001 /* ManageTracksView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -88,6 +89,7 @@
 		200000370000000000000001 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
 		200000380000000000000001 /* FFMiniMusic.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = FFMiniMusic.entitlements; sourceTree = "<group>"; };
 		200000390000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		200000400000000000000001 /* ManageTracksView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManageTracksView.swift; sourceTree = "<group>"; };
 		200000900000000000000001 /* FFMiniMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FFMiniMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		200000910000000000000001 /* FFMiniMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FFMiniMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -234,6 +236,7 @@
 			isa = PBXGroup;
 			children = (
 				200000210000000000000001 /* SettingsView.swift */,
+				200000400000000000000001 /* ManageTracksView.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -411,6 +414,7 @@
 				100000340000000000000001 /* AppContainer.swift in Sources */,
 				100000350000000000000001 /* CarPlayPlaybackController.swift in Sources */,
 				100000360000000000000001 /* CarPlaySceneDelegate.swift in Sources */,
+				100000380000000000000001 /* ManageTracksView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

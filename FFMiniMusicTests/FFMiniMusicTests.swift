@@ -2134,6 +2134,128 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertTrue(player.queue.isShuffleEnabled)
         XCTAssertTrue(controller.hasActiveSession)
     }
+
+    func testMiniPlayerShowsOnlyWhenLibraryTabIsActive() {
+        XCTAssertTrue(AppTab.library.showsMiniPlayer)
+        XCTAssertFalse(AppTab.settings.showsMiniPlayer)
+    }
+
+    @MainActor
+    func testClearCacheForSpecificDriveFileIDsKeepsOtherFilesAndAlbumEntries() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-selective-cache-\(UUID().uuidString)", isDirectory: true)
+        let cacheDir = tempRoot.appendingPathComponent("Cache", isDirectory: true)
+        let docsDir = tempRoot.appendingPathComponent("Docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let suiteName = "ffmini.selective.cache.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let library = LocalMusicLibraryService(baseDirectory: docsDir)
+        let driveService = GoogleDriveService(
+            cacheDirectory: cacheDir,
+            documentsDirectory: docsDir,
+            libraryService: library,
+            userDefaults: defaults
+        )
+
+        let offlineDir = docsDir.appendingPathComponent("DriveOffline", isDirectory: true)
+        try FileManager.default.createDirectory(at: offlineDir, withIntermediateDirectories: true)
+
+        // Create cached file-1, offline file-2, and cached file-3.
+        let file1CacheURL = cacheDir.appendingPathComponent("file-1.mp3")
+        let file2OfflineURL = offlineDir.appendingPathComponent("file-2.mp3")
+        let file3CacheURL = cacheDir.appendingPathComponent("file-3.mp3")
+        try Data(repeating: 0xAA, count: 1024).write(to: file1CacheURL)
+        try Data(repeating: 0xBB, count: 2048).write(to: file2OfflineURL)
+        try Data(repeating: 0xCC, count: 512).write(to: file3CacheURL)
+
+        let album = DriveAlbum(
+            id: "album-1",
+            name: "Drive Mix",
+            items: [
+                DriveItem(id: "file-1", name: "Song One.mp3", mimeType: "audio/mpeg", size: 1024, modifiedTime: nil, fileExtension: "mp3"),
+                DriveItem(id: "file-2", name: "Song Two.mp3", mimeType: "audio/mpeg", size: 2048, modifiedTime: nil, fileExtension: "mp3"),
+                DriveItem(id: "file-3", name: "Song Three.mp3", mimeType: "audio/mpeg", size: 512, modifiedTime: nil, fileExtension: "mp3")
+            ],
+            dateAdded: Date(),
+            lastRefreshed: Date()
+        )
+        driveService.saveDriveAlbum(album)
+
+        let offlineTrack2 = Track(
+            id: "gdrive-file-2",
+            title: "Song Two",
+            source: .googleDrive,
+            localRelativePath: "DriveOffline/file-2.mp3",
+            driveFileId: "file-2"
+        )
+        let localTrack = Track(
+            id: "local-1",
+            title: "Local Song",
+            source: .localFile
+        )
+        library.registerOfflineDriveTrack(offlineTrack2)
+        library.registerOfflineDriveTrack(localTrack)
+        driveService.refreshStorageIndexes()
+
+        XCTAssertTrue(driveService.isCached(fileId: "file-1"))
+        XCTAssertTrue(driveService.isDownloadedOffline(fileId: "file-2"))
+        XCTAssertTrue(driveService.isCached(fileId: "file-3"))
+
+        let clearedCount = driveService.clearCache(forFileIDs: ["file-1", "file-2", "nonexistent"])
+        XCTAssertEqual(clearedCount, 2)
+
+        XCTAssertFalse(driveService.isCached(fileId: "file-1"))
+        XCTAssertFalse(driveService.isDownloadedOffline(fileId: "file-2"))
+        XCTAssertTrue(driveService.isCached(fileId: "file-3"))
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file1CacheURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file2OfflineURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file3CacheURL.path))
+
+        // Album tracks are preserved so tracks remain streamable in Library; local tracks untouched.
+        XCTAssertEqual(driveService.driveAlbums.first?.items.count, 3)
+        XCTAssertFalse(library.tracks.contains(where: { $0.id == "gdrive-file-2" }))
+        XCTAssertTrue(library.tracks.contains(where: { $0.id == "local-1" }))
+    }
+
+    @MainActor
+    func testBatchMoveToDeletedMovesMultipleTracksAndDeduplicates() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-batch-delete-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let library = LocalMusicLibraryService(baseDirectory: tempRoot)
+
+        let local1 = Track(id: "local-a", title: "Local A", source: .localFile)
+        let local2 = Track(id: "local-b", title: "Local B", source: .localFile)
+        library.registerOfflineDriveTrack(local1)
+        library.registerOfflineDriveTrack(local2)
+
+        let driveItem = DriveItem(id: "d-1", name: "Cloud Track.mp3", mimeType: "audio/mpeg", size: 4096, modifiedTime: nil, fileExtension: "mp3")
+        let driveTrack = driveItem.toTrack(albumName: "Cloud")
+
+        library.moveToDeleted([
+            (track: local1, driveItem: nil, sourceDriveAlbumID: nil),
+            (track: driveTrack, driveItem: driveItem, sourceDriveAlbumID: "album-cloud"),
+            (track: local1, driveItem: nil, sourceDriveAlbumID: nil) // duplicate should be ignored
+        ])
+
+        XCTAssertEqual(library.tracks.map(\.id), ["local-b"])
+        XCTAssertEqual(library.deletedTracks.count, 2)
+        XCTAssertTrue(library.isTrackDeleted(id: "local-a"))
+        XCTAssertTrue(library.isTrackDeleted(id: "gdrive-d-1"))
+        XCTAssertTrue(library.isDriveFileDeleted("d-1"))
+
+        library.restoreAllDeletedTracks()
+        XCTAssertTrue(library.deletedTracks.isEmpty)
+        XCTAssertEqual(Set(library.tracks.map(\.id)), Set(["local-a", "local-b"]))
+    }
 }
 
 @MainActor

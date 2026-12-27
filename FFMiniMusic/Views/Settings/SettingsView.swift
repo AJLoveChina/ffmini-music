@@ -50,6 +50,15 @@ struct SettingsView: View {
         return "\(formatBytes(usedCacheSize)) / \(driveService.maxCacheSizeOption.displayName)"
     }
 
+    private var activeTracksCount: Int {
+        LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: driveService.driveAlbums,
+            deletedTrackIDs: library.deletedTrackIDs,
+            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
+        ).count
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -58,10 +67,14 @@ struct SettingsView: View {
                 Section("Playback") {
                     NavigationLink {
                         SleepTimerView()
-                            .withMiniPlayer()
                     } label: {
                         HStack {
-                            Label("Sleep Timer", systemImage: "moon.zzz")
+                            HStack(spacing: 10) {
+                                Image(systemName: "moon.zzz")
+                                    .foregroundStyle(.primary)
+                                Text("Sleep Timer")
+                                    .foregroundStyle(.primary)
+                            }
                             Spacer()
                             SleepTimerStatusText(sleepTimer: player.sleepTimer)
                         }
@@ -70,10 +83,21 @@ struct SettingsView: View {
 
                 Section("Library") {
                     NavigationLink {
+                        ManageTracksView()
+                    } label: {
+                        HStack {
+                            Text("Manage Tracks")
+                            Spacer()
+                            Text("\(activeTracksCount)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
                         DeletedAlbumDetailView()
                     } label: {
                         HStack {
-                            Label("Deleted Tracks", systemImage: "trash")
+                            Text("Deleted Tracks")
                             Spacer()
                             Text("\(library.deletedTracks.count)")
                                 .foregroundStyle(.secondary)
@@ -100,7 +124,7 @@ struct SettingsView: View {
                     Button(role: .destructive) {
                         showClearCacheConfirmation = true
                     } label: {
-                        Label("Clear Cache", systemImage: "trash")
+                        Text("Clear Cache")
                     }
                     .disabled(usedCacheSize == 0)
                 } header: {
@@ -133,6 +157,9 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .onAppear { refreshStorageStats() }
+            .onChange(of: driveService.catalogRevision) { _, _ in
+                refreshStorageStats()
+            }
             .alert(
                 "Clear Cache?",
                 isPresented: $showClearCacheConfirmation
@@ -145,7 +172,6 @@ struct SettingsView: View {
             } message: {
                 Text("This clears all cached and downloaded Google Drive tracks. Your local files and Google Drive files are not affected.")
             }
-            .withMiniPlayer()
         }
     }
 
@@ -351,7 +377,6 @@ private struct GoogleAccountDetailView: View {
         } message: {
             Text("You'll need to sign in again to stream or add songs from Google Drive. Your local files and Google Drive files won't be affected.")
         }
-        .withMiniPlayer()
     }
 }
 
