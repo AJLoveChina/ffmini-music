@@ -61,11 +61,14 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("Cache Used", value: "\(formatBytes(usedCacheSize)) / \(driveService.maxCacheSizeMB) MB")
+                    LabeledContent(
+                        "Cache Used",
+                        value: "\(formatBytes(usedCacheSize)) / \(GoogleDriveService.formatCacheSizeMB(driveService.maxCacheSizeMB))"
+                    )
 
                     Picker("Max Cache Size", selection: maxCacheSizeBinding) {
-                        ForEach(GoogleDriveService.cacheSizeOptionsMB, id: \.self) { sizeMB in
-                            Text("\(sizeMB) MB").tag(sizeMB)
+                        ForEach(GoogleDriveService.availableCacheSizeOptionsMB(including: driveService.maxCacheSizeMB), id: \.self) { sizeMB in
+                            Text(GoogleDriveService.formatCacheSizeMB(sizeMB)).tag(sizeMB)
                         }
                     }
 
@@ -352,5 +355,143 @@ private struct GoogleAccountAvatarView: View {
                     .foregroundStyle(Self.googleBlue)
             }
         }
+    }
+}
+
+struct CacheLimitPickerSheet: View {
+    let estimate: GoogleDriveService.CacheDownloadEstimate
+    let currentLimitMB: Int
+    let onApplyAndDownload: (Int) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedMB: Int
+
+    private var higherOptions: [Int] {
+        estimate.higherCacheSizeOptionsMB()
+    }
+
+    private var minimumFittingMB: Int? {
+        estimate.minimumFittingCacheSizeMB()
+    }
+
+    init(
+        estimate: GoogleDriveService.CacheDownloadEstimate,
+        currentLimitMB: Int,
+        onApplyAndDownload: @escaping (Int) -> Void
+    ) {
+        self.estimate = estimate
+        self.currentLimitMB = currentLimitMB
+        self.onApplyAndDownload = onApplyAndDownload
+        let initialSelection = estimate.recommendedCacheSizeMB()
+            ?? estimate.higherCacheSizeOptionsMB().first
+            ?? currentLimitMB
+        _selectedMB = State(initialValue: initialSelection)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Download Summary") {
+                    LabeledContent("Current Limit", value: GoogleDriveService.formatCacheSizeMB(currentLimitMB))
+                    LabeledContent("Cache Used", value: formatBytes(estimate.currentUsedBytes))
+                    LabeledContent("This Download", value: downloadSummaryText)
+                    if estimate.estimatedDownloadBytes > 0 {
+                        LabeledContent("Projected Total", value: formatBytes(estimate.projectedTotalBytes))
+                    }
+                }
+
+                Section {
+                    ForEach(higherOptions, id: \.self) { sizeMB in
+                        Button {
+                            selectedMB = sizeMB
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text(GoogleDriveService.formatCacheSizeMB(sizeMB))
+                                    .foregroundStyle(.primary)
+
+                                if sizeMB == minimumFittingMB {
+                                    Text("Recommended")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2)
+                                        .background(Color(.tertiarySystemFill), in: Capsule())
+                                }
+
+                                Spacer()
+
+                                if selectedMB == sizeMB {
+                                    Image(systemName: "checkmark")
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selectedMB == sizeMB ? .isSelected : [])
+                    }
+                } header: {
+                    Text("New Max Cache Size")
+                } footer: {
+                    Text(selectionFooterText)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Increase Cache Limit")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        dismiss()
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 0) {
+                    Divider()
+                    Button {
+                        let chosenMB = selectedMB
+                        dismiss()
+                        onApplyAndDownload(chosenMB)
+                    } label: {
+                        Text("Set to \(GoogleDriveService.formatCacheSizeMB(selectedMB)) & Download")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.roundedRectangle(radius: 12))
+                    .controlSize(.large)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .background(.bar)
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var downloadSummaryText: String {
+        let songsText = estimate.trackCount == 1 ? "song" : "songs"
+        guard estimate.estimatedDownloadBytes > 0 else {
+            return "\(estimate.trackCount) \(songsText)"
+        }
+        let sizeText = formatBytes(estimate.estimatedDownloadBytes)
+        let prefix = estimate.unknownSizeCount > 0 ? "≥ " : "~"
+        return "\(estimate.trackCount) \(songsText) (\(prefix)\(sizeText))"
+    }
+
+    private var selectionFooterText: String {
+        let selectedLabel = GoogleDriveService.formatCacheSizeMB(selectedMB)
+        if estimate.fitsWithinCacheLimit(sizeMB: selectedMB) {
+            return "Increasing the limit to \(selectedLabel) gives enough room for this download without removing older cached tracks."
+        }
+        return "The projected cache size still exceeds \(selectedLabel), so older cached tracks may be removed automatically during download."
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }

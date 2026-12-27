@@ -70,4 +70,86 @@ extension View {
     func withMiniPlayer() -> some View {
         modifier(WithMiniPlayerModifier())
     }
+
+    func ambientHeaderBackground(
+        tintColor: Color = AmbientHeaderBackground.defaultDarkTintColor,
+        showsTopGlow: Bool = true
+    ) -> some View {
+        modifier(AmbientHeaderBackgroundModifier(tintColor: tintColor, showsTopGlow: showsTopGlow))
+    }
+}
+
+struct AmbientHeaderBackground: View {
+    static let defaultDarkTintColor = Color(white: 0.16)
+    static let darkBaseColor = Color(white: 0.06)
+    static let gradientTransitionStop: CGFloat = 0.32
+    static let topGlowOpacity: Double = 0.06
+
+    let tintColor: Color
+    var showsTopGlow: Bool = true
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(
+        tintColor: Color = AmbientHeaderBackground.defaultDarkTintColor,
+        showsTopGlow: Bool = true
+    ) {
+        self.tintColor = tintColor
+        self.showsTopGlow = showsTopGlow
+    }
+
+    var body: some View {
+        ZStack {
+            if colorScheme == .dark {
+                LinearGradient(
+                    stops: [
+                        .init(color: tintColor, location: 0.0),
+                        .init(color: Self.darkBaseColor, location: Self.gradientTransitionStop),
+                        .init(color: Self.darkBaseColor, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                if showsTopGlow {
+                    GeometryReader { proxy in
+                        RadialGradient(
+                            colors: [
+                                Color.white.opacity(Self.topGlowOpacity),
+                                Color.clear
+                            ],
+                            center: .top,
+                            startRadius: 0,
+                            endRadius: max(proxy.size.width, 320) * 0.85
+                        )
+                    }
+                    .allowsHitTesting(false)
+                }
+            } else {
+                LinearGradient(
+                    stops: [
+                        .init(color: Color(.secondarySystemBackground), location: 0.0),
+                        .init(color: Color(.systemBackground), location: Self.gradientTransitionStop),
+                        .init(color: Color(.systemBackground), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        }
+        .ignoresSafeArea()
+    }
+}
+
+struct AmbientHeaderBackgroundModifier: ViewModifier {
+    let tintColor: Color
+    let showsTopGlow: Bool
+
+    func body(content: Content) -> some View {
+        ZStack {
+            AmbientHeaderBackground(tintColor: tintColor, showsTopGlow: showsTopGlow)
+            content
+        }
+        .toolbarBackground(.hidden, for: .navigationBar)
+    }
 }

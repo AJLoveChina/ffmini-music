@@ -46,8 +46,7 @@ struct DeletedAlbumDetailView: View {
                 ForEach(deletedEntries) { entry in
                     deletedTrackRow(for: entry)
                         .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
-                        .listRowSeparatorTint(Color.primary.opacity(0.08))
-                        .alignmentGuide(.listRowSeparatorLeading) { _ in 44 }
+                        .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
                             Button {
@@ -72,7 +71,7 @@ struct DeletedAlbumDetailView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Color(.systemBackground))
+        .ambientHeaderBackground()
         .navigationTitle("Deleted Tracks")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

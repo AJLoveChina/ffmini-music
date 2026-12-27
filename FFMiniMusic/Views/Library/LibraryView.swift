@@ -44,6 +44,7 @@ struct LibraryView: View {
     @Environment(GoogleDriveService.self) private var driveService
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(AudioPlayerService.self) private var player
+    @Environment(\.colorScheme) private var colorScheme
 
     private struct DrivePickerPresentation: Identifiable {
         let id = UUID()
@@ -57,7 +58,8 @@ struct LibraryView: View {
         let searchQuery: String
     }
 
-    private struct PendingDownloadConfirmation {
+    private struct PendingDownloadConfirmation: Identifiable {
+        let id = UUID()
         let targets: [Track]
         let estimate: GoogleDriveService.CacheDownloadEstimate
         let exitsSelectionModeOnConfirm: Bool
@@ -75,6 +77,7 @@ struct LibraryView: View {
     @State private var batchDownloadTotal = 0
     @State private var batchDownloadTask: Task<Void, Never>?
     @State private var pendingDownloadConfirmation: PendingDownloadConfirmation?
+    @State private var pendingCacheLimitSelection: PendingDownloadConfirmation?
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var newlyAddedTrackIDs: Set<String> = []
@@ -127,6 +130,7 @@ struct LibraryView: View {
                     trackListView
                 }
             }
+            .ambientHeaderBackground()
             .navigationTitle("Library")
             .searchable(text: $searchText, prompt: "Search songs, artists")
             .toolbar {
@@ -219,6 +223,21 @@ struct LibraryView: View {
                 ),
                 presenting: pendingDownloadConfirmation
             ) { pending in
+                if let recommendedMB = pending.estimate.recommendedCacheSizeMB() {
+                    Button("Increase to \(GoogleDriveService.formatCacheSizeMB(recommendedMB)) & Download") {
+                        pendingDownloadConfirmation = nil
+                        applyCacheLimitAndDownload(recommendedMB, pending: pending)
+                    }
+                }
+                if pending.estimate.hasMultipleHigherCacheOptions {
+                    Button("Choose Cache Limit…") {
+                        pendingDownloadConfirmation = nil
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(150))
+                            pendingCacheLimitSelection = pending
+                        }
+                    }
+                }
                 Button("Download Anyway") {
                     pendingDownloadConfirmation = nil
                     if pending.exitsSelectionModeOnConfirm {
@@ -242,6 +261,14 @@ struct LibraryView: View {
             }
             .animation(.snappy(duration: 0.28), value: toastMessage)
             .withMiniPlayer()
+        }
+        .sheet(item: $pendingCacheLimitSelection) { pending in
+            CacheLimitPickerSheet(
+                estimate: pending.estimate,
+                currentLimitMB: driveService.maxCacheSizeMB
+            ) { newLimitMB in
+                applyCacheLimitAndDownload(newLimitMB, pending: pending)
+            }
         }
     }
 
@@ -549,7 +576,6 @@ struct LibraryView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .background(Color(.systemBackground))
             .refreshable {
                 await refreshDriveAlbums()
             }
@@ -609,8 +635,7 @@ struct LibraryView: View {
         .buttonStyle(.plain)
         .disabled(isSelectingForDownload && !isDownloadableDrive)
         .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
-        .listRowSeparatorTint(Color.primary.opacity(0.08))
-        .alignmentGuide(.listRowSeparatorLeading) { _ in isSelectingForDownload ? 80 : 44 }
+        .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
         .swipeActions(edge: .trailing, allowsFullSwipe: !isSelectingForDownload) {
             if !isSelectingForDownload {
@@ -621,6 +646,10 @@ struct LibraryView: View {
                 }
             }
         }
+    }
+
+    private var bannerSurfaceColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color(.secondarySystemBackground)
     }
 
     private var activeFilterBanner: some View {
@@ -651,7 +680,7 @@ struct LibraryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(bannerSurfaceColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var libraryStatsRow: some View {
@@ -724,7 +753,7 @@ struct LibraryView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(bannerSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -749,7 +778,7 @@ struct LibraryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(bannerSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var downloadSelectionBanner: some View {
@@ -768,7 +797,7 @@ struct LibraryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(bannerSurfaceColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - Actions & Notifications
@@ -900,6 +929,16 @@ struct LibraryView: View {
             exitDownloadSelectionMode()
         }
         startBatchDownload(targets)
+    }
+
+    private func applyCacheLimitAndDownload(_ newLimitMB: Int, pending: PendingDownloadConfirmation) {
+        let protected: Set<String> = player.currentTrack?.driveFileId.map { [$0] } ?? []
+        driveService.setMaxCacheSizeMB(newLimitMB, protectedFileIDs: protected)
+        showToast("Max cache limit set to \(GoogleDriveService.formatCacheSizeMB(newLimitMB))")
+        if pending.exitsSelectionModeOnConfirm {
+            exitDownloadSelectionMode()
+        }
+        startBatchDownload(pending.targets)
     }
 
     private func startBatchDownload(_ targets: [Track]) {

@@ -201,8 +201,22 @@ private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, 
 final class GoogleDriveService: DriveAudioResolving {
     private static let driveFilesEndpoint = "https://www.googleapis.com/drive/v3/files"
     static let defaultMaxCacheSizeMB = 500
-    static let cacheSizeOptionsMB: [Int] = [100, 250, 500, 1000, 2000, 5000]
+    static let cacheSizeOptionsMB: [Int] = [100, 250, 500, 1000, 2000, 5000, 10000, 20000]
     static let maxCacheSizeMBDefaultsKey = "ffmini.drive.maxCacheSizeMB"
+
+    nonisolated static func formatCacheSizeMB(_ sizeMB: Int) -> String {
+        if sizeMB >= 1000 && sizeMB % 1000 == 0 {
+            return "\(sizeMB / 1000) GB"
+        }
+        return "\(sizeMB) MB"
+    }
+
+    nonisolated static func availableCacheSizeOptionsMB(including currentMB: Int) -> [Int] {
+        guard currentMB > 0, !cacheSizeOptionsMB.contains(currentMB) else {
+            return cacheSizeOptionsMB
+        }
+        return (cacheSizeOptionsMB + [currentMB]).sorted()
+    }
 
     private(set) var activeDownloads: [String: Double] = [:]
     private(set) var offlineFileIDs: Set<String> = []
@@ -1182,6 +1196,42 @@ final class GoogleDriveService: DriveAudioResolving {
             maxCacheBytes > 0 && estimatedDownloadBytes > maxCacheBytes
         }
 
+        func higherCacheSizeOptionsMB(
+            from options: [Int] = GoogleDriveService.cacheSizeOptionsMB
+        ) -> [Int] {
+            options
+                .filter { $0 > 0 && Int64($0) * 1_000_000 > maxCacheBytes }
+                .sorted()
+        }
+
+        func fitsWithinCacheLimit(sizeMB: Int) -> Bool {
+            guard sizeMB > 0 else { return false }
+            let candidateBytes = Int64(sizeMB) * 1_000_000
+            if currentUsedBytes >= candidateBytes {
+                return false
+            }
+            if unknownSizeCount > 0 {
+                return candidateBytes > projectedTotalBytes
+            }
+            return candidateBytes >= projectedTotalBytes
+        }
+
+        func minimumFittingCacheSizeMB(
+            from options: [Int] = GoogleDriveService.cacheSizeOptionsMB
+        ) -> Int? {
+            higherCacheSizeOptionsMB(from: options).first { fitsWithinCacheLimit(sizeMB: $0) }
+        }
+
+        func recommendedCacheSizeMB(
+            from options: [Int] = GoogleDriveService.cacheSizeOptionsMB
+        ) -> Int? {
+            minimumFittingCacheSizeMB(from: options) ?? higherCacheSizeOptionsMB(from: options).last
+        }
+
+        var hasMultipleHigherCacheOptions: Bool {
+            higherCacheSizeOptionsMB().count > 1
+        }
+
         var warningMessage: String {
             let songsText = trackCount == 1 ? "song" : "songs"
             let limitText = ByteCountFormatter.string(fromByteCount: maxCacheBytes, countStyle: .file)
@@ -1196,7 +1246,7 @@ final class GoogleDriveService: DriveAudioResolving {
             let sizeQualifier = unknownSizeCount > 0 ? "at least \(downloadText)" : "about \(downloadText)"
 
             if batchAloneExceedsCacheLimit {
-                return "Downloading \(trackCount) \(songsText) (\(sizeQualifier)) exceeds your \(limitText) max cache limit (currently using \(usedText)). Older cached tracks will be removed automatically during download, so not all of these songs can stay cached at once. You can raise the limit in Settings."
+                return "Downloading \(trackCount) \(songsText) (\(sizeQualifier)) exceeds your \(limitText) max cache limit (currently using \(usedText)). Older cached tracks will be removed automatically during download, so not all of these songs can stay cached at once. You can raise the limit now or in Settings."
             }
 
             return "Downloading \(trackCount) \(songsText) (\(sizeQualifier)) will bring your cache to \(projectedText), exceeding your \(limitText) max cache limit. Older cached tracks will be removed automatically to stay within the limit."

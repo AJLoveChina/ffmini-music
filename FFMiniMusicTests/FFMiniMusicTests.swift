@@ -1453,6 +1453,93 @@ final class FFMiniMusicTests: XCTestCase {
     }
 
     @MainActor
+    func testCacheDownloadEstimateHigherLimitRecommendationsAndFormatting() {
+        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(100), "100 MB")
+        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(500), "500 MB")
+        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(1000), "1 GB")
+        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(2000), "2 GB")
+        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(10000), "10 GB")
+        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(20000), "20 GB")
+        XCTAssertEqual(GoogleDriveService.formatCacheSizeMB(1500), "1500 MB")
+
+        XCTAssertEqual(
+            GoogleDriveService.availableCacheSizeOptionsMB(including: 500),
+            GoogleDriveService.cacheSizeOptionsMB
+        )
+        XCTAssertTrue(GoogleDriveService.availableCacheSizeOptionsMB(including: 750).contains(750))
+
+        // Typical case: 100 MB limit, 95.7 MB used, downloading 83.7 MB (projected 179.4 MB) -> recommends 250 MB.
+        let standardOver = GoogleDriveService.CacheDownloadEstimate(
+            trackCount: 24,
+            currentUsedBytes: 95_700_000,
+            estimatedDownloadBytes: 83_700_000,
+            maxCacheBytes: 100_000_000,
+            unknownSizeCount: 0
+        )
+        XCTAssertEqual(
+            standardOver.higherCacheSizeOptionsMB(),
+            [250, 500, 1000, 2000, 5000, 10000, 20000]
+        )
+        XCTAssertEqual(standardOver.minimumFittingCacheSizeMB(), 250)
+        XCTAssertEqual(standardOver.recommendedCacheSizeMB(), 250)
+        XCTAssertTrue(standardOver.hasMultipleHigherCacheOptions)
+        XCTAssertFalse(standardOver.fitsWithinCacheLimit(sizeMB: 100))
+        XCTAssertTrue(standardOver.fitsWithinCacheLimit(sizeMB: 250))
+
+        // Very large batch exceeding even the largest preset falls back to highest preset without falsely claiming it fits.
+        let massiveOver = GoogleDriveService.CacheDownloadEstimate(
+            trackCount: 500,
+            currentUsedBytes: 200_000_000,
+            estimatedDownloadBytes: 25_000_000_000,
+            maxCacheBytes: 500_000_000,
+            unknownSizeCount: 0
+        )
+        XCTAssertNil(massiveOver.minimumFittingCacheSizeMB())
+        XCTAssertEqual(massiveOver.recommendedCacheSizeMB(), 20000)
+        XCTAssertFalse(massiveOver.fitsWithinCacheLimit(sizeMB: 20000))
+
+        // At 10 GB limit, only 20 GB is higher (single higher option).
+        let nearMax = GoogleDriveService.CacheDownloadEstimate(
+            trackCount: 20,
+            currentUsedBytes: 9_000_000_000,
+            estimatedDownloadBytes: 2_000_000_000,
+            maxCacheBytes: 10_000_000_000,
+            unknownSizeCount: 0
+        )
+        XCTAssertEqual(nearMax.higherCacheSizeOptionsMB(), [20000])
+        XCTAssertFalse(nearMax.hasMultipleHigherCacheOptions)
+        XCTAssertEqual(nearMax.recommendedCacheSizeMB(), 20000)
+
+        // Already at maximum preset (20 GB): no higher preset options.
+        let atMax = GoogleDriveService.CacheDownloadEstimate(
+            trackCount: 10,
+            currentUsedBytes: 19_000_000_000,
+            estimatedDownloadBytes: 2_000_000_000,
+            maxCacheBytes: 20_000_000_000,
+            unknownSizeCount: 0
+        )
+        XCTAssertTrue(atMax.higherCacheSizeOptionsMB().isEmpty)
+        XCTAssertNil(atMax.recommendedCacheSizeMB())
+        XCTAssertFalse(atMax.hasMultipleHigherCacheOptions)
+
+        // Unknown file sizes at exact boundary require strictly more than projected bytes.
+        let unknownAtBoundary = GoogleDriveService.CacheDownloadEstimate(
+            trackCount: 1,
+            currentUsedBytes: 100_000_000,
+            estimatedDownloadBytes: 0,
+            maxCacheBytes: 100_000_000,
+            unknownSizeCount: 1
+        )
+        XCTAssertFalse(unknownAtBoundary.fitsWithinCacheLimit(sizeMB: 100))
+        XCTAssertTrue(unknownAtBoundary.fitsWithinCacheLimit(sizeMB: 250))
+        XCTAssertEqual(unknownAtBoundary.recommendedCacheSizeMB(), 250)
+
+        // AmbientHeaderBackground visual stop defaults match spec.
+        XCTAssertEqual(AmbientHeaderBackground.gradientTransitionStop, 0.32, accuracy: 0.001)
+        XCTAssertEqual(AmbientHeaderBackground.topGlowOpacity, 0.06, accuracy: 0.001)
+    }
+
+    @MainActor
     func testDrivePickerSheetNormalizesInitialSearchQuery() {
         XCTAssertNil(DriveFolderPickerSheet.normalizedSearchQuery(nil))
         XCTAssertNil(DriveFolderPickerSheet.normalizedSearchQuery(""))

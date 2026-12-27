@@ -14,13 +14,15 @@ struct DriveFolderView: View {
     @State private var searchText = ""
     @State private var searchResults: [DriveItem] = []
     @State private var isSearching = false
-    private struct PendingCacheWarning {
+    private struct PendingCacheWarning: Identifiable {
+        let id = UUID()
         let item: DriveItem
         let estimate: GoogleDriveService.CacheDownloadEstimate
     }
 
     @State private var offlineNotice: String?
     @State private var pendingCacheWarning: PendingCacheWarning?
+    @State private var pendingCacheLimitSelection: PendingCacheWarning?
 
     private var isShowingSearch: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -75,6 +77,7 @@ struct DriveFolderView: View {
                 listView
             }
         }
+        .ambientHeaderBackground()
         .navigationTitle(folder.name)
         .navigationBarTitleDisplayMode(folder.id == DriveFolderCrumb.root.id ? .large : .inline)
         .searchable(text: $searchText, prompt: "Search audio across Drive")
@@ -114,6 +117,21 @@ struct DriveFolderView: View {
             ),
             presenting: pendingCacheWarning
         ) { pending in
+            if let recommendedMB = pending.estimate.recommendedCacheSizeMB() {
+                Button("Increase to \(GoogleDriveService.formatCacheSizeMB(recommendedMB)) & Download") {
+                    pendingCacheWarning = nil
+                    applyCacheLimitAndDownload(recommendedMB, item: pending.item)
+                }
+            }
+            if pending.estimate.hasMultipleHigherCacheOptions {
+                Button("Choose Cache Limit…") {
+                    pendingCacheWarning = nil
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(150))
+                        pendingCacheLimitSelection = pending
+                    }
+                }
+            }
             Button("Download Anyway") {
                 pendingCacheWarning = nil
                 Task { await downloadOffline(pending.item) }
@@ -124,6 +142,14 @@ struct DriveFolderView: View {
         } message: { pending in
             Text(pending.estimate.warningMessage)
         }
+        .sheet(item: $pendingCacheLimitSelection) { pending in
+            CacheLimitPickerSheet(
+                estimate: pending.estimate,
+                currentLimitMB: driveService.maxCacheSizeMB
+            ) { newLimitMB in
+                applyCacheLimitAndDownload(newLimitMB, item: pending.item)
+            }
+        }
         .withMiniPlayer()
     }
 
@@ -133,6 +159,7 @@ struct DriveFolderView: View {
                 Section("Search Results (\(searchResults.count))") {
                     ForEach(searchResults) { item in
                         audioRow(for: item)
+                            .listRowSeparator(.hidden)
                     }
                 }
             } else {
@@ -165,6 +192,7 @@ struct DriveFolderView: View {
                     Section("Audio Files (\(audioFiles.count))") {
                         ForEach(audioFiles) { item in
                             audioRow(for: item)
+                                .listRowSeparator(.hidden)
                         }
                     }
                 }
@@ -192,6 +220,7 @@ struct DriveFolderView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
     }
 
     @ViewBuilder
@@ -314,6 +343,12 @@ struct DriveFolderView: View {
             pendingCacheWarning = PendingCacheWarning(item: item, estimate: estimate)
             return
         }
+        Task { await downloadOffline(item) }
+    }
+
+    private func applyCacheLimitAndDownload(_ newLimitMB: Int, item: DriveItem) {
+        let protected: Set<String> = player.currentTrack?.driveFileId.map { [$0] } ?? []
+        driveService.setMaxCacheSizeMB(newLimitMB, protectedFileIDs: protected)
         Task { await downloadOffline(item) }
     }
 
