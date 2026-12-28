@@ -8,7 +8,7 @@ import UIKit
 @Observable
 final class GoogleAuthService {
     /// Google Drive's recommended minimal non-restricted scope: grants access only to files
-    /// explicitly selected by the user in Google Picker or created by FFMini Music.
+    /// explicitly selected by the user in Google Picker or created by FFmini Music.
     static let driveFileScope = "https://www.googleapis.com/auth/drive.file"
     static let requiredDriveScopes = [driveFileScope]
 

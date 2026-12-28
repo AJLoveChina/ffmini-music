@@ -2,13 +2,16 @@ import CarPlay
 import Observation
 import UIKit
 
-/// Isolated CarPlay scene delegate.
-/// Uses the shared `AppContainer` without altering the existing iPhone SwiftUI flow.
+/// Minimal single-screen CarPlay scene delegate.
+/// Presents `CPNowPlayingTemplate.shared` directly as the root template using the shared
+/// `AppContainer.shared.audioPlayerService` without altering the iPhone SwiftUI flow.
+@MainActor
 final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
+    static let modeSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
+
     private var interfaceController: CPInterfaceController?
-    private var rootTemplate: CPListTemplate?
-    private var controller: CarPlayPlaybackController?
-    private var lastRenderedState: CarPlayPlaybackControlState?
+    private var signInRestoreTask: Task<Void, Never>?
+    private var connectionGeneration: UInt64 = 0
     private var lastRenderedShuffleState: Bool?
     private var isConnected = false
 
@@ -16,32 +19,29 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         _ templateApplicationScene: CPTemplateApplicationScene,
         didConnect interfaceController: CPInterfaceController
     ) {
+        signInRestoreTask?.cancel()
+        connectionGeneration &+= 1
+        let generation = connectionGeneration
+
         self.interfaceController = interfaceController
         self.isConnected = true
+        self.lastRenderedShuffleState = nil
 
         let container = AppContainer.shared
-        Task {
+        signInRestoreTask = Task {
             await container.restoreGoogleSignInIfNeeded()
         }
 
-        let playbackController = CarPlayPlaybackController(
-            player: container.audioPlayerService,
-            trackProvider: { container.combinedTracks() }
-        )
-        self.controller = playbackController
+        let nowPlaying = CPNowPlayingTemplate.shared
+        nowPlaying.isUpNextButtonEnabled = false
+        nowPlaying.isAlbumArtistButtonEnabled = false
 
-        let listTemplate = CPListTemplate(title: "FFMini Music", sections: [])
-        listTemplate.emptyViewTitleVariants = ["No Music Yet"]
-        listTemplate.emptyViewSubtitleVariants = [
-            "Add local songs or Google Drive albums in FFMini Music on iPhone."
-        ]
-        self.rootTemplate = listTemplate
+        updatePlaybackModeButton(force: true)
+        container.audioPlayerService.refreshNowPlayingInfo()
 
-        configureNowPlayingTemplate(player: container.audioPlayerService)
-        updateUI(force: true)
+        observePlaybackModeChanges(generation: generation)
 
-        interfaceController.setRootTemplate(listTemplate, animated: false, completion: nil)
-        observeStateChanges()
+        interfaceController.setRootTemplate(nowPlaying, animated: false, completion: nil)
     }
 
     func templateApplicationScene(
@@ -49,91 +49,72 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         didDisconnectInterfaceController interfaceController: CPInterfaceController
     ) {
         isConnected = false
+        connectionGeneration &+= 1
+        signInRestoreTask?.cancel()
+        signInRestoreTask = nil
         self.interfaceController = nil
-        self.rootTemplate = nil
-        self.controller = nil
-        self.lastRenderedState = nil
         self.lastRenderedShuffleState = nil
     }
 
-    private func configureNowPlayingTemplate(player: AudioPlayerService) {
-        let nowPlaying = CPNowPlayingTemplate.shared
-        nowPlaying.isUpNextButtonEnabled = false
-        nowPlaying.isAlbumArtistButtonEnabled = false
-        updateNowPlayingButtons(player: player, force: true)
+    // MARK: - Playback Mode Button (List Loop / Shuffle)
+
+    static func modeSymbolName(isShuffleEnabled: Bool) -> String {
+        isShuffleEnabled ? "shuffle" : "repeat"
     }
 
-    private func updateNowPlayingButtons(player: AudioPlayerService, force: Bool = false) {
+    static func modeAccessibilityLabel(isShuffleEnabled: Bool) -> String {
+        isShuffleEnabled ? "Shuffle" : "List Loop"
+    }
+
+    static func makeModeButton(
+        isShuffleEnabled: Bool,
+        onTap: @escaping @MainActor @Sendable () -> Void
+    ) -> CPNowPlayingImageButton {
+        let symbolName = modeSymbolName(isShuffleEnabled: isShuffleEnabled)
+        let image = (UIImage(systemName: symbolName, withConfiguration: modeSymbolConfiguration) ?? UIImage())
+            .withRenderingMode(.alwaysTemplate)
+
+        let button = CPNowPlayingImageButton(image: image) { _ in
+            Task { @MainActor in
+                onTap()
+            }
+        }
+        // Keep unselected in both List Loop and Shuffle modes so Shuffle shows no active highlight box.
+        button.isSelected = false
+        button.accessibilityLabel = modeAccessibilityLabel(isShuffleEnabled: isShuffleEnabled)
+        return button
+    }
+
+    private func makeModeButton(for player: AudioPlayerService) -> CPNowPlayingImageButton {
+        Self.makeModeButton(isShuffleEnabled: player.queue.isShuffleEnabled) { [weak self] in
+            guard let self else { return }
+            AppContainer.shared.audioPlayerService.toggleListLoopAndShuffle()
+            self.updatePlaybackModeButton(force: true)
+        }
+    }
+
+    private func updatePlaybackModeButton(force: Bool) {
+        guard isConnected else { return }
+        let player = AppContainer.shared.audioPlayerService
         let isShuffleEnabled = player.queue.isShuffleEnabled
         guard force || lastRenderedShuffleState != isShuffleEnabled else { return }
         lastRenderedShuffleState = isShuffleEnabled
 
-        let shuffleButton = CPNowPlayingShuffleButton { [weak self] _ in
-            guard let self else { return }
-            AppContainer.shared.audioPlayerService.toggleShuffle()
-            self.updateUI(force: false)
-        }
-        shuffleButton.isSelected = isShuffleEnabled
-        CPNowPlayingTemplate.shared.updateNowPlayingButtons([shuffleButton])
+        CPNowPlayingTemplate.shared.updateNowPlayingButtons([makeModeButton(for: player)])
     }
 
-    private func updateUI(force: Bool = false) {
-        guard isConnected,
-              let rootTemplate,
-              let controller else {
-            return
-        }
-
-        let container = AppContainer.shared
-        updateNowPlayingButtons(player: container.audioPlayerService, force: force)
-
-        let state = controller.controlState()
-        guard force || state != lastRenderedState else { return }
-        lastRenderedState = state
-
-        guard state.hasTracks else {
-            rootTemplate.updateSections([])
-            return
-        }
-
-        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 28, weight: .semibold)
-        let icon = UIImage(systemName: state.systemImageName, withConfiguration: symbolConfig)?
-            .withRenderingMode(.alwaysTemplate)
-
-        let item = CPListItem(
-            text: state.title,
-            detailText: state.detailText,
-            image: icon
-        )
-        item.isPlaying = state.isPlaying
-        item.handler = { [weak self] _, completion in
-            guard let self else {
-                completion()
-                return
-            }
-            self.controller?.handlePlayPauseTap()
-            self.updateUI(force: false)
-            completion()
-        }
-
-        rootTemplate.updateSections([CPListSection(items: [item])])
-    }
-
-    private func observeStateChanges() {
-        guard isConnected else { return }
-        let container = AppContainer.shared
+    private func observePlaybackModeChanges(generation: UInt64) {
+        guard isConnected, connectionGeneration == generation else { return }
+        let player = AppContainer.shared.audioPlayerService
 
         withObservationTracking {
-            _ = container.audioPlayerService.status
-            _ = container.audioPlayerService.currentTrack
-            _ = container.audioPlayerService.queue.isShuffleEnabled
-            _ = container.libraryService.catalogRevision
-            _ = container.googleDriveService.driveAlbums
+            _ = player.queue.isShuffleEnabled
+            _ = player.queue.playbackMode
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isConnected else { return }
-                self.updateUI(force: false)
-                self.observeStateChanges()
+                guard let self, self.isConnected, self.connectionGeneration == generation else { return }
+                self.updatePlaybackModeButton(force: false)
+                self.observePlaybackModeChanges(generation: generation)
             }
         }
     }

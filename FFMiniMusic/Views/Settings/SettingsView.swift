@@ -134,7 +134,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("App", value: "FFMini Music")
+                    LabeledContent("App", value: "FFmini Music")
                     LabeledContent("Version", value: appVersionText)
                     LabeledContent("Supported Audio", value: "MP3, M4A, AAC, FLAC, WAV, AIFF")
                     if let privacyURL = URL(string: "https://music.ffmini.com/privacy") {

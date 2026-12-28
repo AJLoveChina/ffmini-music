@@ -1,7 +1,7 @@
 {
   "name": "ffmini-music-web",
   "private": true,
-  "description": "Homepage and Privacy Policy for FFMini Music iOS app hosted on Cloudflare Workers Static Assets (music.ffmini.com).",
+  "description": "Homepage and Privacy Policy for FFmini Music iOS app hosted on Cloudflare Workers Static Assets (music.ffmini.com).",
   "scripts": {
     "dev": "npx wrangler dev",
     "deploy": "npx wrangler deploy",

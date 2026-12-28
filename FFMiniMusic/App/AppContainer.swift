@@ -38,6 +38,10 @@ final class AppContainer {
         self.googleAuthService = auth
         self.googleDriveService = drive
         self.audioPlayerService = player
+
+        player.setFallbackTrackProvider { [weak self] in
+            self?.combinedTracks() ?? []
+        }
     }
 
     func combinedTracks() -> [Track] {

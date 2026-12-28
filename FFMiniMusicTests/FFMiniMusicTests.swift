@@ -1,3 +1,5 @@
+import CarPlay
+import MediaPlayer
 import XCTest
 @testable import FFMiniMusic
 
@@ -2034,27 +2036,32 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertFalse(SettingsView.isLowDeviceStorage(2_000_000_000))
     }
 
-    // MARK: - CarPlayPlaybackController Tests
+    // MARK: - CarPlay Now Playing & Remote Commands Tests
 
     @MainActor
-    func testCarPlayControlStateWhenLibraryIsEmpty() {
-        let suiteName = "ffmini.carplay.empty.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testCarPlayModeButtonUsesSingleUnselectedImageButtonForListLoopAndShuffle() {
+        let listLoopButton = CarPlaySceneDelegate.makeModeButton(isShuffleEnabled: false) {}
+        XCTAssertTrue(type(of: listLoopButton) == CPNowPlayingImageButton.self)
+        XCTAssertFalse(listLoopButton is CPNowPlayingShuffleButton)
+        XCTAssertFalse(listLoopButton is CPNowPlayingRepeatButton)
+        XCTAssertFalse(listLoopButton.isSelected)
+        XCTAssertEqual(listLoopButton.accessibilityLabel, "List Loop")
+        XCTAssertEqual(CarPlaySceneDelegate.modeSymbolName(isShuffleEnabled: false), "repeat")
+        XCTAssertEqual(listLoopButton.image?.renderingMode, .alwaysTemplate)
 
-        let player = AudioPlayerService(userDefaults: defaults)
-        let controller = CarPlayPlaybackController(player: player, trackProvider: { [] })
-
-        let state = controller.controlState()
-        XCTAssertFalse(state.hasTracks)
-        XCTAssertFalse(state.isPlaying)
-        XCTAssertEqual(state.title, "Play")
-        XCTAssertEqual(state.systemImageName, "play.fill")
+        let shuffleButton = CarPlaySceneDelegate.makeModeButton(isShuffleEnabled: true) {}
+        XCTAssertTrue(type(of: shuffleButton) == CPNowPlayingImageButton.self)
+        XCTAssertFalse(shuffleButton is CPNowPlayingShuffleButton)
+        XCTAssertFalse(shuffleButton is CPNowPlayingRepeatButton)
+        XCTAssertFalse(shuffleButton.isSelected)
+        XCTAssertEqual(shuffleButton.accessibilityLabel, "Shuffle")
+        XCTAssertEqual(CarPlaySceneDelegate.modeSymbolName(isShuffleEnabled: true), "shuffle")
+        XCTAssertEqual(shuffleButton.image?.renderingMode, .alwaysTemplate)
     }
 
     @MainActor
-    func testCarPlayTapPlayDefaultsToShuffleAndTogglesPauseResume() {
-        let suiteName = "ffmini.carplay.shuffle.\(UUID().uuidString)"
+    func testAudioPlayerToggleListLoopAndShuffleStaysInSyncWithPlaybackMode() {
+        let suiteName = "ffmini.carplay.mode.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2065,57 +2072,83 @@ final class FFMiniMusicTests: XCTestCase {
         ]
 
         let player = AudioPlayerService(userDefaults: defaults)
-        let controller = CarPlayPlaybackController(player: player, trackProvider: { tracks })
+        player.play(track: tracks[1], in: tracks)
+        player.pause()
 
-        // Before first tap: Play icon with Shuffle summary.
-        let initialState = controller.controlState()
-        XCTAssertTrue(initialState.hasTracks)
-        XCTAssertEqual(initialState.title, "Play")
-        XCTAssertEqual(initialState.detailText, "Shuffle · 3 songs")
-        XCTAssertEqual(initialState.systemImageName, "play.fill")
+        // Default is List Loop (.list).
+        XCTAssertEqual(player.queue.playbackMode, .list)
         XCTAssertFalse(player.queue.isShuffleEnabled)
+        XCTAssertEqual(player.queue.repeatMode, .all)
 
-        // First tap in CarPlay defaults to Shuffle mode.
-        controller.handlePlayPauseTap()
-        XCTAssertTrue(controller.hasActiveSession)
-        XCTAssertTrue(player.queue.isShuffleEnabled)
+        // Toggle -> Shuffle (.shuffle), preserving current track.
+        player.toggleListLoopAndShuffle()
         XCTAssertEqual(player.queue.playbackMode, .shuffle)
-        XCTAssertNotNil(player.currentTrack)
-        let startedTrackID = player.currentTrack?.id
-
-        // Loading/playing state shows pause icon.
-        let activeState = controller.controlState()
-        XCTAssertEqual(activeState.systemImageName, "pause.fill")
-
-        // Tap again pauses playback and switches back to Play icon with paused track title.
-        controller.handlePlayPauseTap()
-        XCTAssertEqual(player.status, .paused)
-        let pausedState = controller.controlState()
-        XCTAssertEqual(pausedState.title, "Play")
-        XCTAssertEqual(pausedState.systemImageName, "play.fill")
-        XCTAssertFalse(pausedState.isPlaying)
-
-        // Tapping Play again resumes the same track instead of starting a new shuffle.
-        controller.handlePlayPauseTap()
-        XCTAssertEqual(player.currentTrack?.id, startedTrackID)
         XCTAssertTrue(player.queue.isShuffleEnabled)
+        XCTAssertEqual(player.queue.repeatMode, .all)
+        XCTAssertEqual(player.currentTrack?.id, "c2")
+
+        // Toggle -> List Loop (.list), preserving current track.
+        player.toggleListLoopAndShuffle()
+        XCTAssertEqual(player.queue.playbackMode, .list)
+        XCTAssertFalse(player.queue.isShuffleEnabled)
+        XCTAssertEqual(player.queue.repeatMode, .all)
+        XCTAssertEqual(player.currentTrack?.id, "c2")
+
+        // If iPhone was in Single Song mode (.single), CarPlay 2-state toggle switches cleanly to Shuffle, then List Loop.
+        player.setPlaybackMode(.single)
+        XCTAssertEqual(player.queue.playbackMode, .single)
+        player.toggleListLoopAndShuffle()
+        XCTAssertEqual(player.queue.playbackMode, .shuffle)
+        XCTAssertTrue(player.queue.isShuffleEnabled)
+        player.toggleListLoopAndShuffle()
+        XCTAssertEqual(player.queue.playbackMode, .list)
+        XCTAssertFalse(player.queue.isShuffleEnabled)
+        XCTAssertEqual(player.queue.repeatMode, .all)
     }
 
     @MainActor
-    func testCarPlayFirstTapDefaultsToShuffleEvenAfterRestoredNonShufflePhoneState() throws {
-        let suiteName = "ffmini.carplay.restored.\(UUID().uuidString)"
+    func testRemoteCommandCenterEnablesTransportAndDisablesUnusedCommands() {
+        let suiteName = "ffmini.carplay.commands.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        _ = AudioPlayerService(userDefaults: defaults)
+        let commandCenter = MPRemoteCommandCenter.shared()
+
+        // Enabled transport controls.
+        XCTAssertTrue(commandCenter.playCommand.isEnabled)
+        XCTAssertTrue(commandCenter.pauseCommand.isEnabled)
+        XCTAssertTrue(commandCenter.togglePlayPauseCommand.isEnabled)
+        XCTAssertTrue(commandCenter.nextTrackCommand.isEnabled)
+        XCTAssertTrue(commandCenter.previousTrackCommand.isEnabled)
+
+        // Explicitly disabled unused commands.
+        XCTAssertFalse(commandCenter.skipForwardCommand.isEnabled)
+        XCTAssertFalse(commandCenter.skipBackwardCommand.isEnabled)
+        XCTAssertFalse(commandCenter.seekForwardCommand.isEnabled)
+        XCTAssertFalse(commandCenter.seekBackwardCommand.isEnabled)
+        XCTAssertFalse(commandCenter.changePlaybackRateCommand.isEnabled)
+        XCTAssertFalse(commandCenter.ratingCommand.isEnabled)
+        XCTAssertFalse(commandCenter.likeCommand.isEnabled)
+        XCTAssertFalse(commandCenter.dislikeCommand.isEnabled)
+        XCTAssertFalse(commandCenter.bookmarkCommand.isEnabled)
+    }
+
+    @MainActor
+    func testRestoreLastPlaybackStatePublishesNowPlayingInfoAndFallbackStartsFromIdle() throws {
+        let suiteName = "ffmini.carplay.nowplaying.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let tracks = [
-            Track(id: "r1", title: "One", source: .localFile),
-            Track(id: "r2", title: "Two", source: .localFile)
+            Track(id: "r1", title: "Midnight Drive", artist: "Synthwave", duration: 215, source: .localFile),
+            Track(id: "r2", title: "Highway Lights", artist: "Nightliner", duration: 190, source: .localFile)
         ]
 
         let persisted = PersistedPlaybackState(
             trackID: "r1",
             position: 42,
-            duration: 180,
+            duration: 215,
             isShuffleEnabled: false,
             repeatMode: .all
         )
@@ -2123,16 +2156,28 @@ final class FFMiniMusicTests: XCTestCase {
 
         let player = AudioPlayerService(userDefaults: defaults)
         XCTAssertTrue(player.restoreLastPlaybackState(from: tracks))
-        XCTAssertFalse(player.queue.isShuffleEnabled)
 
-        // Phone state is untouched before CarPlay tap; tapping Play in CarPlay starts Shuffle.
-        let controller = CarPlayPlaybackController(player: player, trackProvider: { tracks })
-        XCTAssertFalse(controller.hasActiveSession)
-        XCTAssertEqual(controller.controlState().detailText, "Shuffle · 2 songs")
+        let info = try XCTUnwrap(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertEqual(info[MPMediaItemPropertyTitle] as? String, "Midnight Drive")
+        XCTAssertEqual(info[MPMediaItemPropertyArtist] as? String, "Synthwave")
+        XCTAssertNil(info[MPMediaItemPropertyAlbumTitle])
+        XCTAssertNotNil(info[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)
+        XCTAssertEqual(info[MPMediaItemPropertyPlaybackDuration] as? TimeInterval ?? 0, 215, accuracy: 0.01)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? TimeInterval ?? 0, 42, accuracy: 0.01)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0.0)
 
-        controller.handlePlayPauseTap()
-        XCTAssertTrue(player.queue.isShuffleEnabled)
-        XCTAssertTrue(controller.hasActiveSession)
+        // Fresh player with no restored track starts from fallbackTrackProvider when Play is triggered.
+        let freshSuite = "ffmini.carplay.fallback.\(UUID().uuidString)"
+        let freshDefaults = UserDefaults(suiteName: freshSuite)!
+        defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+
+        let freshPlayer = AudioPlayerService(userDefaults: freshDefaults)
+        freshPlayer.setFallbackTrackProvider { tracks }
+        XCTAssertNil(freshPlayer.currentTrack)
+
+        freshPlayer.resume()
+        XCTAssertEqual(freshPlayer.currentTrack?.id, "r1")
+        freshPlayer.pause()
     }
 
     func testMiniPlayerShowsOnlyWhenLibraryTabIsActive() {

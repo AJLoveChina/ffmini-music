@@ -83,6 +83,7 @@ final class AudioPlayerService {
     private let userDefaults: UserDefaults
     private weak var driveResolver: DriveAudioResolving?
     private var onTrackMetadataEnriched: ((Track) -> Void)?
+    private var fallbackTrackProvider: (() -> [Track])?
 
     private var timeObserverToken: Any?
     private var endObserver: NSObjectProtocol?
@@ -134,6 +135,14 @@ final class AudioPlayerService {
         self.onTrackMetadataEnriched = handler
     }
 
+    func setFallbackTrackProvider(_ provider: @escaping () -> [Track]) {
+        self.fallbackTrackProvider = provider
+    }
+
+    func refreshNowPlayingInfo() {
+        syncNowPlaying()
+    }
+
     /// Restores the last played track and position without loading audio, activating `AVAudioSession`,
     /// or making network requests until the user explicitly presses Play.
     @discardableResult
@@ -171,6 +180,7 @@ final class AudioPlayerService {
             isShuffleEnabled: saved.isShuffleEnabled,
             repeatMode: saved.repeatMode
         )
+        syncNowPlaying()
         return true
     }
 
@@ -212,6 +222,8 @@ final class AudioPlayerService {
                 let resumePosition = pendingRestorePosition
                 pendingRestorePosition = 0
                 startCurrentTrack(initialSeekTime: resumePosition)
+            } else {
+                startFallbackPlaybackIfAvailable()
             }
         case .loading:
             break
@@ -234,7 +246,10 @@ final class AudioPlayerService {
     }
 
     func resume() {
-        guard currentTrack != nil else { return }
+        guard currentTrack != nil else {
+            startFallbackPlaybackIfAvailable()
+            return
+        }
         if player.currentItem == nil {
             let resumePosition = pendingRestorePosition
             pendingRestorePosition = 0
@@ -249,6 +264,10 @@ final class AudioPlayerService {
     }
 
     func nextTrack() {
+        if currentTrack == nil {
+            startFallbackPlaybackIfAvailable()
+            return
+        }
         if queue.advance(manual: true) != nil {
             startCurrentTrack()
         } else {
@@ -257,6 +276,10 @@ final class AudioPlayerService {
     }
 
     func previousTrack() {
+        if currentTrack == nil {
+            startFallbackPlaybackIfAvailable()
+            return
+        }
         refreshTimelineSnapshot()
         if timeline.currentTime > 3.0 {
             seek(to: 0)
@@ -267,11 +290,17 @@ final class AudioPlayerService {
         }
     }
 
+    private func startFallbackPlaybackIfAvailable() {
+        guard let tracks = fallbackTrackProvider?(), !tracks.isEmpty else { return }
+        playAll(tracks, shuffled: queue.isShuffleEnabled)
+    }
+
     func seek(to time: TimeInterval) {
         let clamped = max(0, min(time, max(timeline.duration, 0)))
         if player.currentItem == nil {
             pendingRestorePosition = clamped
             timeline.currentTime = clamped
+            syncNowPlaying()
             persistPlaybackState(force: true)
             return
         }
@@ -336,6 +365,11 @@ final class AudioPlayerService {
     func setPlaybackMode(_ mode: PlaybackMode) {
         queue.playbackMode = mode
         persistPlaybackState(force: true)
+    }
+
+    /// Toggles strictly between List Loop (`.list`) and Shuffle (`.shuffle`) for 2-state controls such as CarPlay.
+    func toggleListLoopAndShuffle() {
+        setPlaybackMode(queue.isShuffleEnabled ? .list : .shuffle)
     }
 
     func toggleShuffle() {
@@ -665,6 +699,7 @@ final class AudioPlayerService {
     }
 
     private func applyObservedTimeline(seconds: TimeInterval, duration dur: TimeInterval?) {
+        let previousDuration = timeline.duration
         let holdRemaining = postSeekTarget != nil && CFAbsoluteTimeGetCurrent() < postSeekHoldDeadline
         if Self.shouldAcceptObservedTime(
             seconds,
@@ -682,6 +717,9 @@ final class AudioPlayerService {
             }
         } else {
             timeline.update(currentTime: nil, duration: dur)
+        }
+        if abs(timeline.duration - previousDuration) >= 0.05 {
+            syncNowPlaying()
         }
     }
 

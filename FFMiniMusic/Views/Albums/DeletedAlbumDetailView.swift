@@ -140,7 +140,7 @@ struct DeletedAlbumDetailView: View {
             Text(
                 driveEntries.isEmpty
                     ? "Restore tracks back to your Library anytime, or permanently delete them from this device."
-                    : "Restore tracks back to your Library anytime, or clear them from FFMini Music. Clearing Google Drive tracks will never remove them from your Google Drive."
+                    : "Restore tracks back to your Library anytime, or clear them from FFmini Music. Clearing Google Drive tracks will never remove them from your Google Drive."
             )
             .font(.footnote)
             .foregroundStyle(.secondary)
@@ -338,7 +338,7 @@ struct DeletedAlbumDetailView: View {
             return "Permanently Delete \(total) \(total == 1 ? "Track" : "Tracks")?"
         }
         if localEntries.isEmpty {
-            return "Clear \(driveEntries.count) \(driveEntries.count == 1 ? "Track" : "Tracks") from FFMini Music?"
+            return "Clear \(driveEntries.count) \(driveEntries.count == 1 ? "Track" : "Tracks") from FFmini Music?"
         }
         return "Clear All \(total) Deleted Tracks?"
     }
@@ -348,22 +348,22 @@ struct DeletedAlbumDetailView: View {
             return "All \(localEntries.count) local \(localEntries.count == 1 ? "track" : "tracks") will be permanently deleted from this device. This cannot be undone."
         }
         if localEntries.isEmpty {
-            return "\(driveEntries.count) Google Drive \(driveEntries.count == 1 ? "track" : "tracks") and any local cached or offline copies will be cleared from FFMini Music. We do not remove files from your Google Drive."
+            return "\(driveEntries.count) Google Drive \(driveEntries.count == 1 ? "track" : "tracks") and any local cached or offline copies will be cleared from FFmini Music. We do not remove files from your Google Drive."
         }
-        return "\(driveEntries.count) Google Drive \(driveEntries.count == 1 ? "track" : "tracks") will be cleared from FFMini Music (we do not remove files from your Google Drive), and \(localEntries.count) local \(localEntries.count == 1 ? "track" : "tracks") will be permanently deleted from this device."
+        return "\(driveEntries.count) Google Drive \(driveEntries.count == 1 ? "track" : "tracks") will be cleared from FFmini Music (we do not remove files from your Google Drive), and \(localEntries.count) local \(localEntries.count == 1 ? "track" : "tracks") will be permanently deleted from this device."
     }
 
     private var singleDeleteDialogTitle: String {
         guard let entry = trackPendingPermanentDelete else { return "Clear Track?" }
         if entry.isGoogleDrive {
-            return "Clear \"\(entry.track.title)\" from FFMini Music?"
+            return "Clear \"\(entry.track.title)\" from FFmini Music?"
         }
         return "Permanently Delete \"\(entry.track.title)\"?"
     }
 
     private func singleDeleteDialogMessage(for entry: DeletedTrack) -> String {
         if entry.isGoogleDrive {
-            return "This clears the track and any local cached or offline copy from FFMini Music. We do not remove this file from your Google Drive."
+            return "This clears the track and any local cached or offline copy from FFmini Music. We do not remove this file from your Google Drive."
         }
         return "This track will be permanently deleted from this device. This cannot be undone."
     }

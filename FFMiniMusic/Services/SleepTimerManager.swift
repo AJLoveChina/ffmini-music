@@ -52,7 +52,7 @@ private final class RepeatingMainTimer {
     init(
         interval: TimeInterval,
         leeway: DispatchTimeInterval = .milliseconds(100),
-        handler: @escaping @MainActor () -> Void
+        handler: @escaping @MainActor @Sendable () -> Void
     ) {
         let safeInterval = max(0.01, interval)
         let timer = DispatchSource.makeTimerSource(queue: .main)

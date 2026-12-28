@@ -1,4 +1,4 @@
-# FFMini Music (Native iOS)
+# FFmini Music (Native iOS)
 
 A 100% native SwiftUI iOS music player (iOS 17+) that plays music from your local phone storage and Google Drive — with **no backend server required**.
 
@@ -9,7 +9,7 @@ A 100% native SwiftUI iOS music player (iOS 17+) that plays music from your loca
   - Automatic metadata & embedded album artwork extraction (`AVAsset`).
 - **Google Drive Music (Client-Side OAuth, No Backend)**
   - Pure on-device Google Sign-In using `GoogleSignIn-iOS` (OAuth 2.0 + PKCE).
-  - Minimal non-restricted `drive.file` scope + Google's first-party mobile OAuth Drive Picker (`accounts.google.com/o/oauth2/v2/auth` with `trigger_onepick=true` + PKCE launched directly in `ASWebAuthenticationSession`, avoiding third-party iframe cookie blocks on iOS Safari) — FFMini Music only accesses audio files you explicitly select.
+  - Minimal non-restricted `drive.file` scope + Google's first-party mobile OAuth Drive Picker (`accounts.google.com/o/oauth2/v2/auth` with `trigger_onepick=true` + PKCE launched directly in `ASWebAuthenticationSession`, avoiding third-party iframe cookie blocks on iOS Safari) — FFmini Music only accesses audio files you explicitly select.
   - Supports streaming with **cache-on-play**, **Save for Offline** playback, and a **Deleted** album (removing Drive tracks only removes them locally — your Google Drive files are never modified or deleted).
 - **Native iOS Playback**
   - Background audio (`AVAudioSession` `.playback` category + `UIBackgroundModes: audio`).
