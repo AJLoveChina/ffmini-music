@@ -2180,6 +2180,143 @@ final class FFMiniMusicTests: XCTestCase {
         freshPlayer.pause()
     }
 
+    @MainActor
+    func testCarPlayColdLaunchAutoStartsRestoredTrackAndPreservesActivePausedSession() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-carplay-cold-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let audioURL = tempDir.appendingPathComponent("carplay-song.mp3")
+        try Data([0x49, 0x44, 0x33, 0x03, 0x00]).write(to: audioURL)
+
+        let suiteName = "ffmini.carplay.coldstart.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let track = Track(
+            id: "gdrive-cp-1",
+            title: "Night Cruise",
+            artist: "FM-84",
+            duration: 210,
+            source: .googleDrive,
+            driveFileId: "cp-1",
+            fileExtension: "mp3"
+        )
+        let persisted = PersistedPlaybackState(
+            trackID: track.id,
+            position: 15,
+            duration: 210,
+            isShuffleEnabled: false,
+            repeatMode: .all
+        )
+        defaults.set(try JSONEncoder().encode(persisted), forKey: AudioPlayerService.persistedPlaybackStateDefaultsKey)
+
+        let resolver = MockDriveAudioResolver { _, _ in audioURL }
+        let player = AudioPlayerService(driveResolver: resolver, userDefaults: defaults)
+        defer {
+            player.setCarPlayConnected(false)
+            player.pause()
+        }
+
+        XCTAssertTrue(player.restoreLastPlaybackState(from: [track]))
+        XCTAssertEqual(player.status, .paused)
+        XCTAssertFalse(player.isAudioSessionActive)
+
+        // Simulate locked iPhone cold-launching from CarPlay.
+        player.setAppInForeground(false)
+        player.setCarPlayConnected(true)
+        XCTAssertTrue(player.startCarPlayPlaybackIfNeeded())
+
+        for _ in 0..<40 where !player.isPlaying {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(player.status, .playing)
+        XCTAssertTrue(player.isAudioSessionActive)
+        XCTAssertFalse(player.startCarPlayPlaybackIfNeeded())
+
+        // Pausing in CarPlay while phone is locked keeps AVAudioSession active and does not auto-unpause.
+        player.pause()
+        XCTAssertEqual(player.status, .paused)
+        XCTAssertTrue(player.isAudioSessionActive)
+        XCTAssertFalse(player.startCarPlayPlaybackIfNeeded())
+        XCTAssertEqual(player.status, .paused)
+
+        // Disconnecting CarPlay while paused in background deactivates AVAudioSession.
+        player.setCarPlayConnected(false)
+        XCTAssertFalse(player.isAudioSessionActive)
+
+        // Reconnecting CarPlay later resumes cleanly when CarPlay becomes active again.
+        player.setCarPlayConnected(true)
+        XCTAssertTrue(player.startCarPlayPlaybackIfNeeded())
+        XCTAssertEqual(player.status, .playing)
+    }
+
+    @MainActor
+    func testCarPlayColdLaunchStartsFallbackLibraryWhenNoPersistedStateExists() {
+        let suiteName = "ffmini.carplay.coldfallback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let emptyPlayer = AudioPlayerService(userDefaults: defaults)
+        emptyPlayer.setFallbackTrackProvider { [] }
+        emptyPlayer.setCarPlayConnected(true)
+        XCTAssertFalse(emptyPlayer.startCarPlayPlaybackIfNeeded())
+        XCTAssertEqual(emptyPlayer.status, .idle)
+
+        let tracks = [
+            Track(id: "cf-1", title: "First Song", artist: "Artist 1", source: .localFile),
+            Track(id: "cf-2", title: "Second Song", artist: "Artist 2", source: .localFile)
+        ]
+        let player = AudioPlayerService(userDefaults: defaults)
+        defer {
+            player.setCarPlayConnected(false)
+            player.pause()
+        }
+        player.setFallbackTrackProvider { tracks }
+        player.setCarPlayConnected(true)
+
+        XCTAssertTrue(player.startCarPlayPlaybackIfNeeded())
+        XCTAssertEqual(player.currentTrack?.id, "cf-1")
+    }
+
+    @MainActor
+    func testGoogleDriveServiceAwaitsEnsureSignedInHandlerBeforeFailingNotSignedIn() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-drive-auth-hook-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let service = GoogleDriveService(
+            cacheDirectory: tempDir.appendingPathComponent("cache"),
+            documentsDirectory: tempDir
+        )
+        var restoreAttempts = 0
+        service.setEnsureSignedInHandler {
+            restoreAttempts += 1
+        }
+
+        let uncachedTrack = Track(
+            id: "gdrive-uncached-auth",
+            title: "Uncached Track",
+            source: .googleDrive,
+            driveFileId: "uncached-auth-file",
+            fileExtension: "mp3"
+        )
+
+        do {
+            _ = try await service.resolvePlayableURL(for: uncachedTrack) { _ in }
+            XCTFail("Expected DriveError.notSignedIn when no Google user is restored")
+        } catch let error as GoogleDriveService.DriveError {
+            if case .notSignedIn = error {
+                XCTAssertEqual(restoreAttempts, 1)
+            } else {
+                XCTFail("Unexpected DriveError: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
     func testMiniPlayerShowsOnlyWhenLibraryTabIsActive() {
         XCTAssertTrue(AppTab.library.showsMiniPlayer)
         XCTAssertFalse(AppTab.settings.showsMiniPlayer)

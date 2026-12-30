@@ -6,9 +6,10 @@ import UIKit
 /// Presents `CPNowPlayingTemplate.shared` directly as the root template using the shared
 /// `AppContainer.shared.audioPlayerService` without altering the iPhone SwiftUI flow.
 @MainActor
-final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
+final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPInterfaceControllerDelegate {
     static let modeSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
 
+    private weak var templateApplicationScene: CPTemplateApplicationScene?
     private var interfaceController: CPInterfaceController?
     private var signInRestoreTask: Task<Void, Never>?
     private var connectionGeneration: UInt64 = 0
@@ -23,11 +24,14 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         connectionGeneration &+= 1
         let generation = connectionGeneration
 
+        self.templateApplicationScene = templateApplicationScene
         self.interfaceController = interfaceController
+        interfaceController.delegate = self
         self.isConnected = true
         self.lastRenderedShuffleState = nil
 
         let container = AppContainer.shared
+        container.audioPlayerService.setCarPlayConnected(true)
         signInRestoreTask = Task {
             await container.restoreGoogleSignInIfNeeded()
         }
@@ -41,7 +45,15 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
 
         observePlaybackModeChanges(generation: generation)
 
-        interfaceController.setRootTemplate(nowPlaying, animated: false, completion: nil)
+        interfaceController.setRootTemplate(nowPlaying, animated: false) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.activatePlaybackIfCarPlayIsForeground()
+            }
+        }
+
+        if templateApplicationScene.activationState == .foregroundActive {
+            activatePlaybackIfCarPlayIsForeground(forceActive: true)
+        }
     }
 
     func templateApplicationScene(
@@ -52,8 +64,33 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         connectionGeneration &+= 1
         signInRestoreTask?.cancel()
         signInRestoreTask = nil
+        self.interfaceController?.delegate = nil
         self.interfaceController = nil
+        self.templateApplicationScene = nil
         self.lastRenderedShuffleState = nil
+        AppContainer.shared.audioPlayerService.setCarPlayConnected(false)
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        if let carPlayScene = scene as? CPTemplateApplicationScene {
+            templateApplicationScene = carPlayScene
+        }
+        activatePlaybackIfCarPlayIsForeground(forceActive: true)
+    }
+
+    func templateDidAppear(_ aTemplate: CPTemplate, animated: Bool) {
+        guard aTemplate === CPNowPlayingTemplate.shared else { return }
+        activatePlaybackIfCarPlayIsForeground()
+    }
+
+    private func activatePlaybackIfCarPlayIsForeground(forceActive: Bool = false) {
+        guard isConnected else { return }
+        let isForegroundActive = forceActive || templateApplicationScene?.activationState == .foregroundActive
+        guard isForegroundActive else { return }
+
+        let player = AppContainer.shared.audioPlayerService
+        updatePlaybackModeButton(force: false)
+        player.startCarPlayPlaybackIfNeeded()
     }
 
     // MARK: - Playback Mode Button (List Loop / Shuffle)

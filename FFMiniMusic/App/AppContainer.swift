@@ -12,7 +12,7 @@ final class AppContainer {
     let googleDriveService: GoogleDriveService
     let audioPlayerService: AudioPlayerService
 
-    private var hasRestoredGoogleSignIn = false
+    private var restoreSignInTask: Task<Void, Never>?
 
     private init() {
         let library = LocalMusicLibraryService()
@@ -39,6 +39,10 @@ final class AppContainer {
         self.googleDriveService = drive
         self.audioPlayerService = player
 
+        drive.setEnsureSignedInHandler { [weak self] in
+            await self?.restoreGoogleSignInIfNeeded()
+        }
+
         player.setFallbackTrackProvider { [weak self] in
             self?.combinedTracks() ?? []
         }
@@ -54,8 +58,17 @@ final class AppContainer {
     }
 
     func restoreGoogleSignInIfNeeded() async {
-        guard !hasRestoredGoogleSignIn, !googleAuthService.isSignedIn else { return }
-        hasRestoredGoogleSignIn = true
-        await googleAuthService.restorePreviousSignIn()
+        guard !googleAuthService.isSignedIn else { return }
+        if let existingTask = restoreSignInTask {
+            await existingTask.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.googleAuthService.restorePreviousSignIn()
+        }
+        restoreSignInTask = task
+        defer { restoreSignInTask = nil }
+        await task.value
     }
 }

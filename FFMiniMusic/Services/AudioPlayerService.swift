@@ -104,8 +104,9 @@ final class AudioPlayerService {
     private var lastPersistedTimestamp: CFAbsoluteTime = 0
     private var wasPlayingBeforeInterruption = false
     private var isAppInForeground: Bool
+    private(set) var isCarPlayConnected = false
     private var isAudioSessionConfigured = false
-    private var isAudioSessionActive = false
+    private(set) var isAudioSessionActive = false
 
     init(
         driveResolver: DriveAudioResolving? = nil,
@@ -137,6 +138,49 @@ final class AudioPlayerService {
 
     func setFallbackTrackProvider(_ provider: @escaping () -> [Track]) {
         self.fallbackTrackProvider = provider
+    }
+
+    func setCarPlayConnected(_ connected: Bool) {
+        guard isCarPlayConnected != connected else { return }
+        isCarPlayConnected = connected
+        if !connected && !isAppInForeground && !isPlaying && !isLoading {
+            deactivateAudioSessionIfIdle()
+        }
+    }
+
+    /// Starts or resumes playback when CarPlay's `CPNowPlayingTemplate` becomes active on a cold launch
+    /// (or after the audio session was deactivated) so MediaRemote registers FFmini Music as the active
+    /// Now Playing client without requiring the user to open the iPhone app first.
+    /// Does not unpause if the user deliberately paused during an active CarPlay session.
+    @discardableResult
+    func startCarPlayPlaybackIfNeeded() -> Bool {
+        if isPlaying || isLoading {
+            syncNowPlaying()
+            return false
+        }
+
+        // If playback was already started in this active session and deliberately paused,
+        // keep it paused and simply refresh Now Playing metadata.
+        if status == .paused && player.currentItem != nil && isAudioSessionActive {
+            syncNowPlaying()
+            return false
+        }
+
+        if currentTrack != nil {
+            if case .failed = status {
+                togglePlayPause()
+            } else {
+                resume()
+            }
+            return true
+        }
+
+        guard let tracks = fallbackTrackProvider?(), !tracks.isEmpty else {
+            syncNowPlaying()
+            return false
+        }
+        playAll(tracks, shuffled: queue.isShuffleEnabled)
+        return true
     }
 
     func refreshNowPlayingInfo() {
@@ -232,6 +276,14 @@ final class AudioPlayerService {
 
     func pause() {
         sleepTimer.handleExternalPlaybackInterruption()
+        if isLoading {
+            loadTask?.cancel()
+            loadTask = nil
+            loadGeneration &+= 1
+            if player.currentItem == nil && timeline.currentTime > 0 {
+                pendingRestorePosition = timeline.currentTime
+            }
+        }
         player.pause()
         if currentTrack != nil {
             status = .paused
@@ -240,7 +292,7 @@ final class AudioPlayerService {
         updateTimeObserverState()
         syncNowPlaying()
         persistPlaybackState(force: true)
-        if !isAppInForeground {
+        if !isAppInForeground && !isCarPlayConnected {
             deactivateAudioSessionIfIdle()
         }
     }
@@ -256,11 +308,22 @@ final class AudioPlayerService {
             startCurrentTrack(initialSeekTime: resumePosition)
             return
         }
-        activateAudioSession()
-        player.play()
         status = .playing
         updateTimeObserverState()
-        syncNowPlaying()
+        if isAudioSessionActive {
+            player.play()
+            syncNowPlaying()
+        } else {
+            syncNowPlaying()
+            let generation = loadGeneration
+            Task { [weak self] in
+                guard let self else { return }
+                _ = await self.activateAudioSessionAsync()
+                guard self.isPlaying, self.loadGeneration == generation, self.player.currentItem != nil else { return }
+                self.player.play()
+                self.syncNowPlaying()
+            }
+        }
     }
 
     func nextTrack() {
@@ -475,11 +538,21 @@ final class AudioPlayerService {
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
+                _ = await self.activateAudioSessionAsync()
+                try Task.checkCancellation()
+                guard self.loadGeneration == generation, self.currentTrack?.id == track.id else { return }
+                self.syncNowPlaying()
+
                 let playableURL = try await self.resolveURL(for: track, generation: generation)
                 try Task.checkCancellation()
                 guard self.loadGeneration == generation, self.currentTrack?.id == track.id else { return }
 
-                self.activateAudioSession()
+                if !self.isAudioSessionActive {
+                    _ = await self.activateAudioSessionAsync()
+                    try Task.checkCancellation()
+                    guard self.loadGeneration == generation, self.currentTrack?.id == track.id else { return }
+                }
+
                 let item = AVPlayerItem(url: playableURL)
                 self.observeItemEnd(item)
                 self.player.replaceCurrentItem(with: item)
@@ -627,33 +700,60 @@ final class AudioPlayerService {
 
     private func configureAudioSession() {
         guard !isAudioSessionConfigured else { return }
-        isAudioSessionConfigured = true
-        audioSessionQueue.async {
+        audioSessionQueue.async { [weak self] in
+            let configured: Bool
             do {
                 let session = AVAudioSession.sharedInstance()
                 try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+                configured = true
             } catch {
                 // Audio session activation will be retried when playback begins.
+                configured = false
+            }
+            guard configured else { return }
+            Task { @MainActor [weak self] in
+                self?.isAudioSessionConfigured = true
             }
         }
     }
 
-    private func activateAudioSession() {
+    @discardableResult
+    private func activateAudioSessionAsync() async -> Bool {
         let needsConfig = !isAudioSessionConfigured
-        guard needsConfig || !isAudioSessionActive else { return }
-        isAudioSessionConfigured = true
-        isAudioSessionActive = true
-        audioSessionQueue.async {
-            let session = AVAudioSession.sharedInstance()
-            if needsConfig {
-                try? session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-            }
-            try? session.setActive(true)
+        if !needsConfig && isAudioSessionActive {
+            return true
         }
+        let result: (configured: Bool, active: Bool) = await withCheckedContinuation { continuation in
+            audioSessionQueue.async {
+                let session = AVAudioSession.sharedInstance()
+                var configured = !needsConfig
+                if needsConfig {
+                    do {
+                        try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+                        configured = true
+                    } catch {
+                        configured = false
+                    }
+                }
+                let active: Bool
+                do {
+                    try session.setActive(true)
+                    active = true
+                } catch {
+                    active = false
+                }
+                continuation.resume(returning: (configured, active))
+            }
+        }
+        if result.configured {
+            isAudioSessionConfigured = true
+        }
+        isAudioSessionActive = result.active
+        return result.active
     }
 
     private func deactivateAudioSessionIfIdle() {
-        guard isAudioSessionActive, !isPlaying else { return }
+        guard isAudioSessionActive, !isPlaying, !isLoading, !isCarPlayConnected else { return }
         isAudioSessionActive = false
         audioSessionQueue.async {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -952,7 +1052,7 @@ final class AudioPlayerService {
     private func syncNowPlaying() {
         let isHoldingSeek = isSeekInFlight || (postSeekTarget != nil && CFAbsoluteTimeGetCurrent() < postSeekHoldDeadline)
         let safeElapsed: TimeInterval
-        if isHoldingSeek {
+        if isHoldingSeek || player.currentItem == nil {
             safeElapsed = timeline.currentTime
         } else {
             let elapsed = CMTimeGetSeconds(player.currentTime())

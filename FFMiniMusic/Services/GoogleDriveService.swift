@@ -345,6 +345,7 @@ final class GoogleDriveService: DriveAudioResolving {
     private var activeDownloadTokens: [String: UUID] = [:]
     private var currentUser: GIDGoogleUser?
     private let accessTokenProvider: (@MainActor () async throws -> String)?
+    private var ensureSignedInHandler: (@MainActor () async -> Void)?
     private let availableStorageBytesProvider: () -> Int64?
     private let session: URLSession
     private let userDefaults: UserDefaults
@@ -390,6 +391,10 @@ final class GoogleDriveService: DriveAudioResolving {
 
     func updateAuthorizer(from user: GIDGoogleUser?) {
         self.currentUser = user
+    }
+
+    func setEnsureSignedInHandler(_ handler: @escaping @MainActor () async -> Void) {
+        self.ensureSignedInHandler = handler
     }
 
     private func ensureDirectoriesExist() {
@@ -1716,6 +1721,9 @@ final class GoogleDriveService: DriveAudioResolving {
                 throw DriveError.notSignedIn
             }
             return token
+        }
+        if currentUser == nil && GIDSignIn.sharedInstance.currentUser == nil {
+            await ensureSignedInHandler?()
         }
         guard let user = currentUser ?? GIDSignIn.sharedInstance.currentUser else {
             throw DriveError.notSignedIn

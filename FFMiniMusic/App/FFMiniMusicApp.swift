@@ -27,7 +27,7 @@ struct FFMiniMusicApp: App {
                     _ = googleAuthService.handleOpenURL(url)
                 }
                 .task {
-                    await googleAuthService.restorePreviousSignIn()
+                    await AppContainer.shared.restoreGoogleSignInIfNeeded()
                 }
         }
     }
