@@ -3277,6 +3277,13 @@ final class FFMiniMusicTests: XCTestCase {
         let pickedFile = externalSourceDir.appendingPathComponent("Midnight Drive.mp3")
         let audioPayload = Data([0x49, 0x44, 0x33, 0x03, 0x00, 0x09, 0x08, 0x07])
         try audioPayload.write(to: pickedFile)
+        // Attach a custom extended attribute to simulate Files app metadata (e.g., kMDItemLastUsedDate)
+        // and verify direct staging strips it when writing clean bytes.
+        let xattrName = "com.ffmini.test.lastUsed"
+        let xattrValue = Data("recent".utf8)
+        _ = xattrValue.withUnsafeBytes { ptr in
+            setxattr(pickedFile.path, xattrName, ptr.baseAddress, xattrValue.count, 0, 0)
+        }
 
         // Library starts completely empty (no local music imported).
         let library = LocalMusicLibraryService(baseDirectory: tempRoot)
@@ -3293,6 +3300,8 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(stagedFile.title, "Midnight Drive")
         XCTAssertEqual(stagedFile.fileExtension, "mp3")
         XCTAssertTrue(FileManager.default.fileExists(atPath: stagedFile.stagedURL.path))
+        XCTAssertEqual(try Data(contentsOf: stagedFile.stagedURL), audioPayload)
+        XCTAssertEqual(getxattr(stagedFile.stagedURL.path, xattrName, nil, 0, 0, 0), -1)
 
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockDriveURLProtocol.self]

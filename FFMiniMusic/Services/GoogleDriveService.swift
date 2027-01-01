@@ -2740,10 +2740,7 @@ final class GoogleDriveService: DriveAudioResolving {
             let stagedURL = batchDir.appendingPathComponent("\(fileID).\(ext)")
 
             do {
-                if fm.fileExists(atPath: stagedURL.path) {
-                    try fm.removeItem(at: stagedURL)
-                }
-                try fm.copyItem(at: url, to: stagedURL)
+                try copyFileContentsWithoutMetadata(from: url, to: stagedURL)
 
                 let attributes = try? fm.attributesOfItem(atPath: stagedURL.path)
                 let fileSize = (attributes?[.size] as? NSNumber)?.int64Value
@@ -2782,6 +2779,39 @@ final class GoogleDriveService: DriveAudioResolving {
             try? fm.removeItem(at: batchDir)
         }
         return (staged, failedCount)
+    }
+
+    /// Streams raw file bytes into a brand-new file so no filesystem extended attributes
+    /// (such as Spotlight `kMDItemLastUsedDate`, `Always Open With`, or Finder tags)
+    /// are carried over from the user-picked source file.
+    nonisolated static func copyFileContentsWithoutMetadata(from sourceURL: URL, to destinationURL: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+
+        let reader = try FileHandle(forReadingFrom: sourceURL)
+        defer { try? reader.close() }
+
+        do {
+            let writer = try FileHandle(forWritingTo: destinationURL)
+            defer { try? writer.close() }
+
+            let chunkSize = 256 * 1024
+            while true {
+                let chunk: Data? = try autoreleasepool {
+                    try reader.read(upToCount: chunkSize)
+                }
+                guard let chunk, !chunk.isEmpty else { break }
+                try writer.write(contentsOf: chunk)
+            }
+        } catch {
+            try? fm.removeItem(at: destinationURL)
+            throw error
+        }
     }
 
     static func cleanupStagedDirectUploadFiles(_ files: [StagedDirectUploadFile]) {
