@@ -29,13 +29,12 @@ When the user asks to **submit to Xcode build**, **run an Xcode build**, **trigg
    - Stage and commit the relevant changes to `main`, then run `git push origin main`.
    - Do **not** manually bump `CURRENT_PROJECT_VERSION` in `FFMiniMusic.xcodeproj/project.pbxproj` unless the user explicitly asks (Xcode Cloud manages build numbers).
 
-3. **Create and push the next `ios-v*` Git tag to trigger Xcode Cloud.**
-   - Pushing to `main` alone does **not** start Xcode Cloud; **pushing a new `ios-v*` tag is required** to trigger the Xcode Cloud workflow (`Build - iOS` and `Archive - iOS`).
-   - Run `git fetch --tags` and inspect the highest existing tag with `git tag -l 'ios-v*' --sort=-v:refname | head -n 1` (format: `ios-v1.0.<N>`, e.g., `ios-v1.0.23`).
-   - Increment the patch number by 1 (e.g., `ios-v1.0.23` -> `ios-v1.0.24`), unless the user specifies a different tag name.
-   - Create a lightweight tag on the target commit (`git tag ios-v<major>.<minor>.<patch>`) and push it (`git push origin ios-v<major>.<minor>.<patch>`).
+3. **Create and push a new `ios-*` Git tag to trigger Xcode Cloud.**
+   - Pushing to `main` alone does **not** start Xcode Cloud; the Xcode Cloud workflow (`Build - iOS` and `Archive - iOS`) is configured to trigger on **tags beginning with `ios-`**.
+   - Tag versions do **not** track the iOS app's `MARKETING_VERSION`; use a UTC timestamp format `ios-<YYYYMMDD-HHMMSS>` (e.g., `ios-20270101-185829`), unless the user specifies a different tag name.
+   - Create a lightweight tag on the target commit (`git tag ios-<YYYYMMDD-HHMMSS>`) and push it (`git push origin ios-<YYYYMMDD-HHMMSS>`).
 
 4. **Confirm submission.**
    - Report the pushed commit SHA and tag name, and check GitHub commit check-runs (`gh api repos/AJLoveChina/ffmini-music/commits/<sha>/check-runs`) to verify Xcode Cloud status when available.
-   - Do **not** create a new `ios-v*` tag for unrelated/docs-only commits unless the user explicitly asks for an Xcode/Cloud/App Store build.
+   - Do **not** create a new `ios-*` tag for unrelated/docs-only commits unless the user explicitly asks for an Xcode/Cloud/App Store build.
 
