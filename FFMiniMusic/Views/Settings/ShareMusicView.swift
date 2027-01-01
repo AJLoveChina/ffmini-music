@@ -8,8 +8,11 @@ struct ShareMusicView: View {
     @Environment(MusicShareService.self) private var shareService
 
     @State private var isPresentingTrackPicker = false
-    @State private var editableName = ""
+    @State private var isPresentingRenameAlert = false
+    @State private var renameDraft = ""
     @State private var showStopSharingConfirmation = false
+    @State private var copiedRecently = false
+    @State private var copyResetTask: Task<Void, Never>?
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var actionError: String?
@@ -29,18 +32,17 @@ struct ShareMusicView: View {
         return result
     }
 
-    private var trimmedEditableName: String {
-        editableName.trimmingCharacters(in: .whitespacesAndNewlines)
+    private var trimmedRenameDraft: String {
+        renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var hasUnsavedNameChange: Bool {
-        guard let currentName = shareService.currentShare?.name else { return false }
-        return !trimmedEditableName.isEmpty && trimmedEditableName != currentName
+    private var isAuthorizedForDrive: Bool {
+        googleAuth.isSignedIn && googleAuth.hasDriveScope
     }
 
     var body: some View {
         Group {
-            if !googleAuth.isSignedIn || !googleAuth.hasDriveScope {
+            if !isAuthorizedForDrive {
                 signInRequiredView
             } else if shareService.isLoading && shareService.currentShare == nil {
                 VStack(spacing: 12) {
@@ -58,20 +60,27 @@ struct ShareMusicView: View {
         }
         .navigationTitle("Share Music")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            if googleAuth.isSignedIn && googleAuth.hasDriveScope {
-                await shareService.refreshMyShare()
-                syncEditableName()
+        .toolbar {
+            if isAuthorizedForDrive,
+               let share = shareService.currentShare,
+               let url = share.url {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ShareLink(item: url, subject: Text(share.name)) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("Share Link")
+                }
             }
         }
-        .onChange(of: shareService.currentShare?.name) { _, _ in
-            syncEditableName()
+        .task {
+            if isAuthorizedForDrive {
+                await shareService.refreshMyShare()
+            }
         }
         .onChange(of: googleAuth.hasDriveScope) { _, hasScope in
             if hasScope && googleAuth.isSignedIn {
                 Task {
                     await shareService.refreshMyShare()
-                    syncEditableName()
                 }
             }
         }
@@ -82,10 +91,20 @@ struct ShareMusicView: View {
                 initialSelectedIDs: Set((shareService.currentManifest?.tracks ?? []).map(\.id)),
                 isEditingExisting: shareService.currentShare != nil
             ) { record in
-                syncEditableName()
-                showToast("Share link ready")
                 UIPasteboard.general.string = record.shareUrl
+                showToast("Share link ready & copied")
             }
+        }
+        .alert("Rename Share", isPresented: $isPresentingRenameAlert) {
+            TextField("Share Name", text: $renameDraft)
+                .textInputAutocapitalization(.words)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                Task { await performRename() }
+            }
+            .disabled(trimmedRenameDraft.isEmpty || shareService.isSaving)
+        } message: {
+            Text("Your share link stays the same when you rename this group.")
         }
         .alert("Stop Sharing?", isPresented: $showStopSharingConfirmation) {
             Button("Stop Sharing", role: .destructive) {
@@ -108,14 +127,19 @@ struct ShareMusicView: View {
         }
         .overlay(alignment: .top) {
             if let toastMessage {
-                Text(toastMessage)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(Color.black.opacity(0.82), in: Capsule())
-                    .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.green)
+                    Text(toastMessage)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.black.opacity(0.84), in: Capsule())
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(.snappy(duration: 0.25), value: toastMessage)
@@ -147,15 +171,21 @@ struct ShareMusicView: View {
         List {
             Section {
                 VStack(spacing: 16) {
-                    Image(systemName: "link.badge.plus")
-                        .font(.system(size: 40, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.top, 8)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.12))
+                        Image(systemName: "person.2.fill")
+                            .font(.system(size: 28, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .frame(width: 64, height: 64)
+                    .padding(.top, 6)
 
                     VStack(spacing: 6) {
-                        Text("No Music Is Shared")
+                        Text("Share Your Music with Friends")
                             .font(.title3.weight(.semibold))
-                        Text("Pick Google Drive tracks to create a public share link. Friends can open the link, view all tracks, add copies to their own Google Drive, and play them in FFmini Music.")
+                            .multilineTextAlignment(.center)
+                        Text("Choose music from your Google Drive to create a link friends can open, save, and play.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -164,7 +194,7 @@ struct ShareMusicView: View {
                     Button {
                         isPresentingTrackPicker = true
                     } label: {
-                        Label("Select Tracks to Share", systemImage: "music.note.list")
+                        Text("Select Music to Share")
                             .font(.body.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
@@ -192,7 +222,37 @@ struct ShareMusicView: View {
             }
 
             Section {
-                SharePermissionNoticeRow()
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Shared music is public — anyone with your link can view and download the shared files.")
+                            .font(.footnote)
+                            .foregroundStyle(.primary.opacity(0.85))
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("DO NOT share sensitive audio files.")
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.orange.opacity(0.12))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+                )
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
             }
         }
         .listStyle(.insetGrouped)
@@ -204,71 +264,110 @@ struct ShareMusicView: View {
     private func activeShareView(share: RemoteShareRecord) -> some View {
         let tracks = shareService.currentManifest?.tracks ?? []
         let trackCount = tracks.isEmpty ? share.trackCount : tracks.count
+        let totalBytes = shareService.currentManifest?.totalSizeBytes ?? 0
+        let totalSizeText: String? = totalBytes > 0
+            ? ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            : nil
+        let shortURL = displayShareURL(share.shareUrl)
 
         return List {
             Section {
-                HStack(spacing: 10) {
-                    TextField("Share Group Name", text: $editableName)
-                        .textInputAutocapitalization(.words)
-                        .disabled(shareService.isSaving)
-                        .submitLabel(.done)
-                        .onSubmit {
-                            if hasUnsavedNameChange {
-                                Task { await performRename() }
-                            }
-                        }
-
-                    if hasUnsavedNameChange {
-                        Button("Save") {
-                            Task { await performRename() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(shareService.isSaving)
-                    }
-                }
-            } header: {
-                Text("Share Group Name")
-            } footer: {
-                Text("You can share one active group at a time. Editing the name or tracks keeps the same share link.")
-            }
-
-            Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(share.shareUrl)
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
+                VStack(alignment: .leading, spacing: 14) {
+                    // Title + Inline Rename Trigger
                     HStack(spacing: 10) {
-                        Button {
-                            UIPasteboard.general.string = share.shareUrl
-                            showToast("Link copied")
-                        } label: {
-                            Label("Copy Link", systemImage: "doc.on.doc")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
+                        Text(share.name)
+                            .font(.title3.weight(.bold))
+                            .lineLimit(1)
 
-                        if let url = share.url {
-                            ShareLink(item: url, subject: Text(share.name)) {
-                                Label("Share", systemImage: "square.and.arrow.up")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
+                        Spacer(minLength: 0)
+
+                        Button {
+                            renameDraft = share.name
+                            isPresentingRenameAlert = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 32)
+                                .background(Color(.tertiarySystemFill), in: Circle())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(shareService.isSaving)
+                        .accessibilityLabel("Rename Share")
                     }
+
+                    // Clean Link Pill with 1-tap Copy
+                    HStack(spacing: 8) {
+                        Image(systemName: "link")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+
+                        Text(shortURL)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .textSelection(.enabled)
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            copyShareLink(share.shareUrl)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
+                                    .font(.caption.weight(.semibold))
+                                Text(copiedRecently ? "Copied" : "Copy")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(copiedRecently ? Color.green : Color.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.leading, 12)
+                    .padding(.trailing, 6)
+                    .padding(.vertical, 6)
+                    .background(
+                        Color(.tertiarySystemFill),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+
+                    // Full-width Stop Sharing Button
+                    Button {
+                        showStopSharingConfirmation = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            if shareService.isSaving {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.red)
+                                Text(shareService.statusMessage ?? "Updating...")
+                                    .font(.subheadline.weight(.semibold))
+                            } else {
+                                Text("Stop Sharing")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                        }
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(
+                            Color.red.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(shareService.isSaving)
                 }
                 .padding(.vertical, 4)
-
-                SharePermissionNoticeRow()
-            } header: {
-                Text("Share Link")
+            } footer: {
+                Text("Anyone with your link can view and download the shared files. Stopping sharing sets them back to private.")
             }
 
             Section {
@@ -276,86 +375,109 @@ struct ShareMusicView: View {
                     Text("\(trackCount) \(trackCount == 1 ? "track" : "tracks") shared")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(tracks) { track in
-                        HStack(spacing: 10) {
-                            Image(systemName: "music.note")
-                                .font(.subheadline)
+                    ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                        HStack(spacing: 12) {
+                            Text("\(index + 1)")
+                                .font(.caption.weight(.medium).monospacedDigit())
                                 .foregroundStyle(.secondary)
-                                .frame(width: 20)
+                                .frame(minWidth: 20, alignment: .trailing)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(track.displayTitle)
-                                    .font(.body)
+                                    .font(.subheadline.weight(.medium))
                                     .lineLimit(1)
-                                HStack(spacing: 6) {
+
+                                HStack(spacing: 4) {
                                     Text(track.formatBadge)
                                     if let size = track.formattedSize {
                                         Text("·")
                                         Text(size)
                                     }
                                 }
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                             }
 
                             Spacer(minLength: 0)
                         }
+                        .padding(.vertical, 1)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button {
+                                if tracks.count <= 1 {
+                                    showStopSharingConfirmation = true
+                                } else {
+                                    Task { await performRemoveTrack(track) }
+                                }
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                            .tint(.red)
+                            .disabled(shareService.isSaving)
+                        }
                     }
                 }
-
-                Button {
-                    isPresentingTrackPicker = true
-                } label: {
-                    Label("Edit Shared Tracks", systemImage: "pencil")
-                }
-                .disabled(availableDriveItems.isEmpty || shareService.isSaving)
             } header: {
                 HStack {
-                    Text("Shared Tracks")
+                    Text(sharedTracksHeaderTitle(count: trackCount, totalSizeText: totalSizeText))
                     Spacer()
-                    Text("\(trackCount)")
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section {
-                Button(role: .destructive) {
-                    showStopSharingConfirmation = true
-                } label: {
-                    HStack {
-                        Spacer()
-                        if shareService.isSaving {
-                            ProgressView()
-                                .controlSize(.small)
-                                .padding(.trailing, 6)
-                            Text(shareService.statusMessage ?? "Updating...")
-                        } else {
-                            Text("Stop Sharing")
-                                .font(.body.weight(.medium))
-                        }
-                        Spacer()
+                    Button("Edit") {
+                        isPresentingTrackPicker = true
                     }
+                    .textCase(nil)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .disabled(availableDriveItems.isEmpty || shareService.isSaving)
                 }
-                .disabled(shareService.isSaving)
-            } footer: {
-                Text("Stopping deletes this share link and sets tracks shared by FFmini Music back to private in Google Drive.")
             }
         }
         .listStyle(.insetGrouped)
         .refreshable {
             await shareService.refreshMyShare()
-            syncEditableName()
         }
     }
 
-    private func syncEditableName() {
-        editableName = shareService.currentShare?.name ?? MusicShareService.defaultGroupName
+    private func sharedTracksHeaderTitle(count: Int, totalSizeText: String?) -> String {
+        let base = "\(count) Shared \(count == 1 ? "Track" : "Tracks")"
+        if let totalSizeText {
+            return "\(base) · \(totalSizeText)"
+        }
+        return base
+    }
+
+    private func displayShareURL(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+    }
+
+    private func copyShareLink(_ urlString: String) {
+        UIPasteboard.general.string = urlString
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        copiedRecently = true
+        showToast("Link copied")
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            copiedRecently = false
+        }
     }
 
     private func performRename() async {
+        let cleaned = trimmedRenameDraft
+        guard !cleaned.isEmpty, cleaned != shareService.currentShare?.name else { return }
         do {
-            _ = try await shareService.renameShare(to: trimmedEditableName)
+            _ = try await shareService.renameShare(to: cleaned)
             showToast("Name updated")
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func performRemoveTrack(_ track: SharedTrackItem) async {
+        do {
+            _ = try await shareService.removeSharedTrack(id: track.id)
+            showToast("Track removed from share")
         } catch {
             actionError = error.localizedDescription
         }
@@ -378,27 +500,6 @@ struct ShareMusicView: View {
             guard !Task.isCancelled else { return }
             toastMessage = nil
         }
-    }
-}
-
-struct SharePermissionNoticeRow: View {
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "globe")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.blue)
-                .padding(.top, 2)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Anyone with the link")
-                    .font(.subheadline.weight(.semibold))
-                Text("Anyone on the internet with this link can view these tracks and save a copy to their Google Drive. Files remain unlisted and won't appear in search.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.vertical, 2)
     }
 }
 
@@ -454,17 +555,29 @@ struct ShareTrackPickerView: View {
         !filteredItems.isEmpty && filteredItems.allSatisfy { selectedIDs.contains($0.id) }
     }
 
+    private var selectedSummaryText: String {
+        let count = selectedItems.count
+        guard count > 0 else { return "Choose at least 1 track" }
+        let base = "\(count) \(count == 1 ? "track" : "tracks")"
+        let totalBytes = selectedItems.reduce(Int64(0)) { $0 + max(0, $1.size ?? 0) }
+        guard totalBytes > 0 else { return base }
+        let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+        return "\(base) · \(sizeText)"
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section("Share Group Name") {
-                    TextField("My Shared Music", text: $groupName)
-                        .textInputAutocapitalization(.words)
-                        .disabled(shareService.isSaving)
-                }
-
                 Section {
-                    SharePermissionNoticeRow()
+                    HStack(spacing: 12) {
+                        Text("Name")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        TextField("My Shared Music", text: $groupName)
+                            .font(.subheadline.weight(.medium))
+                            .textInputAutocapitalization(.words)
+                            .disabled(shareService.isSaving)
+                    }
                 }
 
                 Section {
@@ -485,15 +598,15 @@ struct ShareTrackPickerView: View {
                                 HStack(spacing: 12) {
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                         .font(.title3)
-                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.6))
+                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.45))
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.displayTitle)
-                                            .font(.body)
+                                            .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
 
-                                        HStack(spacing: 6) {
+                                        HStack(spacing: 4) {
                                             if let ext = item.inferredExtension?.uppercased() {
                                                 Text(ext)
                                             }
@@ -518,13 +631,14 @@ struct ShareTrackPickerView: View {
                     HStack {
                         Text("Google Drive Tracks")
                         Spacer()
-                        Text("\(selectedItems.count) selected")
+                        Text("\(selectedItems.count) of \(availableItems.count) selected")
+                            .textCase(nil)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle(isEditingExisting ? "Edit Shared Music" : "Share Music")
+            .navigationTitle(isEditingExisting ? "Edit Shared Music" : "Select Tracks")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Google Drive tracks")
             .toolbar {
@@ -536,7 +650,7 @@ struct ShareTrackPickerView: View {
                 }
                 if !filteredItems.isEmpty {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button(allVisibleSelected ? "Deselect All" : "Select All") {
+                        Button(allVisibleSelected ? "Clear" : "Select All") {
                             toggleSelectAllVisible()
                         }
                         .disabled(shareService.isSaving)
@@ -546,17 +660,25 @@ struct ShareTrackPickerView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {
                     Divider()
-                    if let progressText {
-                        HStack(spacing: 8) {
+
+                    HStack(spacing: 8) {
+                        if let progressText {
                             ProgressView()
                                 .controlSize(.small)
                             Text(progressText)
-                                .font(.footnote)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text(selectedSummaryText)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 16)
+                        Spacer(minLength: 0)
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
 
                     Button {
                         Task { await saveSelectedShare() }
@@ -572,7 +694,6 @@ struct ShareTrackPickerView: View {
                     .disabled(selectedItems.isEmpty || shareService.isSaving)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 12)
-                    .padding(.top, progressText == nil ? 8 : 0)
                 }
                 .background(.bar)
             }
@@ -588,17 +709,18 @@ struct ShareTrackPickerView: View {
                 Text(errorMessage ?? "")
             }
         }
+        .presentationDragIndicator(.visible)
     }
 
     private var primaryButtonTitle: String {
         if shareService.isSaving {
-            return "Saving..."
+            return progressText ?? "Saving..."
         }
         let count = selectedItems.count
         if isEditingExisting {
-            return count == 0 ? "Select Tracks" : "Update Share Link (\(count))"
+            return count == 0 ? "Select Tracks" : "Save Changes (\(count))"
         }
-        return count == 0 ? "Select Tracks" : "Get Share Link (\(count))"
+        return count == 0 ? "Select Tracks" : "Create Share Link (\(count))"
     }
 
     private func toggleSelection(_ id: String) {

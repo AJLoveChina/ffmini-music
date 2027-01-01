@@ -2659,6 +2659,96 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(deletedPermissionFileIDs, ["track-private"])
         XCTAssertFalse(shareService.isSharingActive)
     }
+
+    @MainActor
+    func testMusicShareServiceRemoveSharedTrackUpdatesManifestAndRevertsPermission() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-share-remove-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        var deletedPermissionFileIDs: [String] = []
+        var putCallCount = 0
+
+        MockDriveURLProtocol.handler = { request in
+            let url = request.url!
+            let path = url.path
+            let method = request.httpMethod ?? "GET"
+
+            if method == "GET", path.hasSuffix("/permissions") {
+                let isAlreadyPublic = path.contains("track-already-public")
+                let body = isAlreadyPublic
+                    ? #"{"permissions":[{"id":"anyoneWithLink","type":"anyone","role":"reader"}]}"#
+                    : #"{"permissions":[{"id":"owner","type":"user","role":"owner"}]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+
+            if method == "POST", path.hasSuffix("/permissions") {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"id":"anyoneWithLink"}"#.utf8))
+            }
+
+            if method == "DELETE", path.hasSuffix("/permissions/anyoneWithLink") {
+                let parts = path.split(separator: "/")
+                if parts.count >= 3 {
+                    deletedPermissionFileIDs.append(String(parts[parts.count - 3]))
+                }
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+
+            if method == "GET", path == "/drive/v3/files" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"files":[{"id":"share-folder-1","name":"FFmini Music Shares"}]}"#.utf8))
+            }
+
+            if (method == "POST" || method == "PATCH"), path.hasPrefix("/upload/drive/v3/files") {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"id":"manifest-file-999"}"#.utf8))
+            }
+
+            if method == "PUT", path == "/api/share" {
+                putCallCount += 1
+                let count = putCallCount == 1 ? 2 : 1
+                let response = """
+                {"share":{"hashId":"hash1234567890ab","shareUrl":"https://music.ffmini.com/s/hash1234567890ab","name":"Morning Commute","manifestFileId":"manifest-file-999","trackCount":\(count),"createdAt":"2027-01-01T00:00:00Z","updatedAt":"2027-01-01T00:00:00Z"}}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(response.utf8))
+            }
+
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let auth = GoogleAuthService(config: AppConfig(googleClientID: "", googleReversedClientID: nil))
+        let drive = GoogleDriveService(
+            cacheDirectory: tempRoot.appendingPathComponent("Cache", isDirectory: true),
+            documentsDirectory: tempRoot,
+            session: mockSession,
+            accessTokenProvider: { "mock-access-token" }
+        )
+        let shareService = MusicShareService(
+            authService: auth,
+            driveService: drive,
+            session: mockSession,
+            documentsDirectory: tempRoot,
+            idTokenProvider: { "mock-id-token" }
+        )
+
+        let tracks = [
+            DriveItem(id: "track-private", name: "Private.mp3", mimeType: "audio/mpeg", size: 3000, modifiedTime: nil, fileExtension: "mp3"),
+            DriveItem(id: "track-already-public", name: "Public.mp3", mimeType: "audio/mpeg", size: 4000, modifiedTime: nil, fileExtension: "mp3")
+        ]
+
+        _ = try await shareService.saveShare(name: "Morning Commute", selectedItems: tracks)
+        XCTAssertEqual(shareService.activeSharedTrackCount, 2)
+
+        let updated = try await shareService.removeSharedTrack(id: "track-private")
+        XCTAssertEqual(updated.trackCount, 1)
+        XCTAssertEqual(shareService.activeSharedTrackCount, 1)
+        XCTAssertEqual(shareService.currentManifest?.tracks.map(\.id), ["track-already-public"])
+        XCTAssertEqual(deletedPermissionFileIDs, ["track-private"])
+    }
 }
 
 @MainActor

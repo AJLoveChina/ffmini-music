@@ -108,8 +108,15 @@ struct SettingsView: View {
                         HStack {
                             Text("Share Music")
                             Spacer()
-                            Text(shareStatusText)
-                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                if shareService.isSharingActive {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 8, height: 8)
+                                }
+                                Text(shareStatusText)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
 

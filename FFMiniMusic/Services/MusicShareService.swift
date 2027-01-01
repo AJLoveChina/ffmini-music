@@ -345,6 +345,68 @@ final class MusicShareService {
         return record
     }
 
+    @discardableResult
+    func removeSharedTrack(id trackID: String) async throws -> RemoteShareRecord {
+        guard let existingShare = currentShare, var manifest = currentManifest else {
+            throw ShareError.shareNotFound
+        }
+        guard let removedTrack = manifest.tracks.first(where: { $0.id == trackID }) else {
+            return existingShare
+        }
+        let remainingTracks = manifest.tracks.filter { $0.id != trackID }
+        guard !remainingTracks.isEmpty else {
+            throw ShareError.noTracksSelected
+        }
+
+        isSaving = true
+        errorMessage = nil
+        statusMessage = "Removing track..."
+        defer {
+            isSaving = false
+            statusMessage = nil
+        }
+
+        manifest.tracks = remainingTracks
+        manifest.updatedAt = Date()
+        let data = try Self.encodeManifest(manifest)
+        let shareFolderID = try await driveService.findOrCreateAppFolder(named: Self.shareFolderName)
+        let manifestFileID = try await driveService.uploadJSONFile(
+            data: data,
+            fileName: Self.shareManifestFileName,
+            folderId: shareFolderID,
+            existingFileId: existingShare.manifestFileId
+        )
+        _ = try await driveService.ensurePublicReadPermission(fileId: manifestFileID)
+
+        let idToken = try await validIDToken()
+        let payload: [String: Any] = [
+            "name": existingShare.name,
+            "manifestFileId": manifestFileID,
+            "trackCount": remainingTracks.count
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let url = apiBaseURL.appendingPathComponent("api/share")
+        let responseData = try await performBackendRequest(
+            url: url,
+            method: "PUT",
+            bearerToken: idToken,
+            body: body
+        )
+        let envelope = try JSONDecoder().decode(ShareEnvelope.self, from: responseData)
+        guard let record = envelope.share else {
+            throw ShareError.invalidServerResponse
+        }
+
+        if removedTrack.madePublicByApp ?? true {
+            try? await driveService.removePublicReadPermission(fileId: trackID)
+        }
+
+        currentShare = record
+        currentManifest = manifest
+        persistState()
+        return record
+    }
+
     /// Stops sharing immediately: deletes the backend link, removes `share.json`, and reverts
     /// tracks that FFmini Music made public back to private in Google Drive.
     func stopSharing() async throws {
