@@ -146,12 +146,17 @@ struct TrackRowView: View, Equatable {
     let isPlaying: Bool
     let isLoading: Bool
     var showAlbumInSubtitle: Bool = true
+    var isOfflineDownloaded: Bool? = nil
     var isCached: Bool = false
     var downloadProgress: Double? = nil
     var isSelectionMode: Bool = false
     var isSelectable: Bool = true
     var isSelected: Bool = false
     var isNewlyAddedHighlighted: Bool = false
+
+    private var resolvedIsOfflineDownloaded: Bool {
+        isOfflineDownloaded ?? (track.localRelativePath != nil)
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -183,7 +188,7 @@ struct TrackRowView: View, Equatable {
                 } else {
                     TrackSourceIndicatorView(
                         source: track.source,
-                        isOfflineDownloaded: track.localRelativePath != nil,
+                        isOfflineDownloaded: resolvedIsOfflineDownloaded,
                         isCached: isCached
                     )
                 }

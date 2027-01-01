@@ -190,8 +190,14 @@ enum LibraryAlbumDestination: Hashable, Sendable {
 enum LibraryTrackCatalog {
     /// Combines persisted local/offline library tracks with all tracks from added Google Drive albums,
     /// including cloud-only tracks that have not been downloaded yet, sorted newest-added first.
-    /// When a Google Drive track has already been downloaded offline into `localTracks`, the richer
-    /// offline entry (with extracted metadata, duration, and artwork) is kept and deduplicated by ID.
+    ///
+    /// Order stability guarantee:
+    /// A Google Drive track's `dateAdded` and relative tie-breaking position always come from its
+    /// canonical `driveAlbums` entry (never from when or whether it was downloaded/cached into
+    /// `localTracks`). When an offline/cached entry exists in `localTracks`, its richer metadata
+    /// (extracted title, artist, duration, artwork, and `localRelativePath`) is merged in place
+    /// without changing the track's list position.
+    ///
     /// Tracks whose IDs appear in `deletedTrackIDs` are excluded (they live in the Deleted album).
     static func combinedTracks(
         localTracks: [Track],
@@ -199,17 +205,18 @@ enum LibraryTrackCatalog {
         deletedTrackIDs: Set<String> = [],
         offlinePathProvider: (String) -> String?
     ) -> [Track] {
-        var albumNameByTrackID: [String: String] = [:]
-        var driveDateAddedByTrackID: [String: Date] = [:]
-        for album in driveAlbums {
-            for item in album.items {
-                let trackID = "gdrive-\(item.id)"
-                if albumNameByTrackID[trackID] == nil {
-                    albumNameByTrackID[trackID] = album.name
+        var offlineDriveTracksByID: [String: Track] = [:]
+        var nonDriveLocalTracks: [Track] = []
+        nonDriveLocalTracks.reserveCapacity(localTracks.count)
+
+        for track in localTracks {
+            guard !deletedTrackIDs.contains(track.id) else { continue }
+            if track.source == .googleDrive {
+                if offlineDriveTracksByID[track.id] == nil {
+                    offlineDriveTracksByID[track.id] = track
                 }
-                if driveDateAddedByTrackID[trackID] == nil, let added = item.dateAdded {
-                    driveDateAddedByTrackID[trackID] = added
-                }
+            } else {
+                nonDriveLocalTracks.append(track)
             }
         }
 
@@ -217,29 +224,49 @@ enum LibraryTrackCatalog {
         result.reserveCapacity(localTracks.count + driveAlbums.reduce(0) { $0 + $1.items.count })
         var seenIDs = Set<String>()
 
-        for var track in localTracks {
-            guard !deletedTrackIDs.contains(track.id) else { continue }
-            if track.source == .googleDrive {
-                if track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   let fallbackAlbum = albumNameByTrackID[track.id] {
-                    track.album = fallbackAlbum
-                }
-                if let driveAdded = driveDateAddedByTrackID[track.id], driveAdded > track.dateAdded {
-                    track.dateAdded = driveAdded
-                }
-            }
+        // 1. Add non-Drive local tracks (in their persisted order).
+        for track in nonDriveLocalTracks {
             if seenIDs.insert(track.id).inserted {
                 result.append(track)
             }
         }
 
+        // 2. Add Google Drive tracks in canonical `driveAlbums` order, merging richer offline
+        //    metadata in place so downloading/caching/evicting never alters list position.
         for album in driveAlbums {
-            for track in album.toTracks(offlinePathProvider: offlinePathProvider) {
-                guard !deletedTrackIDs.contains(track.id) else { continue }
-                if seenIDs.insert(track.id).inserted {
-                    result.append(track)
+            for item in album.items {
+                let trackID = "gdrive-\(item.id)"
+                guard !deletedTrackIDs.contains(trackID),
+                      seenIDs.insert(trackID).inserted else {
+                    continue
+                }
+
+                let canonicalDateAdded = item.dateAdded ?? item.modifiedTime ?? album.dateAdded
+                if var offlineTrack = offlineDriveTracksByID[trackID] {
+                    if offlineTrack.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        offlineTrack.album = album.name
+                    }
+                    offlineTrack.dateAdded = canonicalDateAdded
+                    result.append(offlineTrack)
+                } else {
+                    result.append(
+                        item.toTrack(
+                            albumName: album.name,
+                            offlineRelativePath: offlinePathProvider(item.id),
+                            dateAdded: canonicalDateAdded
+                        )
+                    )
                 }
             }
+        }
+
+        // 3. Preserve any orphaned offline Google Drive tracks not currently referenced by an album.
+        for track in localTracks where track.source == .googleDrive {
+            guard !deletedTrackIDs.contains(track.id),
+                  seenIDs.insert(track.id).inserted else {
+                continue
+            }
+            result.append(track)
         }
 
         return result.sorted { $0.dateAdded > $1.dateAdded }

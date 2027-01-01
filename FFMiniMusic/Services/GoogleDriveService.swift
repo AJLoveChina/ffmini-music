@@ -4,6 +4,179 @@ import GoogleSignIn
 import Observation
 import Security
 
+enum DriveBatchHTTP {
+    static let endpointURL = URL(string: "https://www.googleapis.com/batch/drive/v3")!
+    static let maxBatchSize = 50
+
+    struct SubRequest: Equatable, Sendable {
+        let contentID: String
+        let method: String
+        let pathAndQuery: String
+        let body: Data?
+        let contentType: String?
+
+        init(
+            contentID: String,
+            method: String,
+            pathAndQuery: String,
+            body: Data? = nil,
+            contentType: String? = nil
+        ) {
+            self.contentID = contentID
+            self.method = method
+            self.pathAndQuery = pathAndQuery
+            self.body = body
+            self.contentType = contentType
+        }
+    }
+
+    struct SubResponse: Equatable, Sendable {
+        let contentID: String
+        let statusCode: Int
+        let body: Data
+    }
+
+    static func buildMultipartBody(
+        requests: [SubRequest],
+        boundary: String
+    ) -> Data {
+        var data = Data()
+        for req in requests {
+            data.append(Data("--\(boundary)\r\n".utf8))
+            data.append(Data("Content-Type: application/http\r\n".utf8))
+            data.append(Data("Content-ID: <\(req.contentID)>\r\n\r\n".utf8))
+            data.append(Data("\(req.method) \(req.pathAndQuery) HTTP/1.1\r\n".utf8))
+            if let contentType = req.contentType {
+                data.append(Data("Content-Type: \(contentType)\r\n".utf8))
+            }
+            if let body = req.body, !body.isEmpty {
+                data.append(Data("Content-Length: \(body.count)\r\n\r\n".utf8))
+                data.append(body)
+                data.append(Data("\r\n".utf8))
+            } else {
+                data.append(Data("\r\n".utf8))
+            }
+        }
+        data.append(Data("--\(boundary)--\r\n".utf8))
+        return data
+    }
+
+    static func extractBoundary(fromContentType contentType: String?) -> String? {
+        guard let contentType else { return nil }
+        for segment in contentType.split(separator: ";") {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("boundary=") {
+                var value = String(trimmed.dropFirst("boundary=".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.hasPrefix("\"") && value.hasSuffix("\"") && value.count >= 2 {
+                    value = String(value.dropFirst().dropLast())
+                }
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
+    }
+
+    static func normalizeResponseContentID(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("<") && value.hasSuffix(">") && value.count >= 2 {
+            value = String(value.dropFirst().dropLast())
+        }
+        if value.lowercased().hasPrefix("response-") {
+            value = String(value.dropFirst("response-".count))
+        }
+        if value.hasPrefix("<") && value.hasSuffix(">") && value.count >= 2 {
+            value = String(value.dropFirst().dropLast())
+        }
+        return value
+    }
+
+    static func parseMultipartResponse(
+        data: Data,
+        boundary: String
+    ) -> [SubResponse] {
+        guard !boundary.isEmpty,
+              let rawString = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            return []
+        }
+
+        let delimiter = "--\(boundary)"
+        let parts = rawString.components(separatedBy: delimiter)
+        var responses: [SubResponse] = []
+
+        for rawPart in parts {
+            let trimmedPart = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedPart.isEmpty || trimmedPart == "--" {
+                continue
+            }
+
+            guard let outerSplit = splitHeadersAndBody(trimmedPart) else { continue }
+            var contentID = ""
+            for line in outerSplit.headers.components(separatedBy: .newlines) {
+                let cleanedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let colonIdx = cleanedLine.firstIndex(of: ":") {
+                    let headerName = cleanedLine[..<colonIdx]
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    if headerName == "content-id" {
+                        let rawValue = String(cleanedLine[cleanedLine.index(after: colonIdx)...])
+                        contentID = normalizeResponseContentID(rawValue)
+                    }
+                }
+            }
+
+            let innerHTTP = outerSplit.body.trimmingCharacters(in: .newlines)
+            guard !innerHTTP.isEmpty else { continue }
+
+            let innerSplit = splitHeadersAndBody(innerHTTP)
+            let innerHeaderSection = innerSplit?.headers ?? innerHTTP
+            let innerBodyText = (innerSplit?.body ?? "").trimmingCharacters(in: .newlines)
+
+            let headerLines = innerHeaderSection.components(separatedBy: .newlines)
+            guard let statusLine = headerLines.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let statusCode = parseHTTPStatusCode(statusLine) else {
+                continue
+            }
+
+            responses.append(
+                SubResponse(
+                    contentID: contentID,
+                    statusCode: statusCode,
+                    body: Data(innerBodyText.utf8)
+                )
+            )
+        }
+
+        return responses
+    }
+
+    private static func splitHeadersAndBody(_ text: String) -> (headers: String, body: String)? {
+        let crlfRange = text.range(of: "\r\n\r\n")
+        let lfRange = text.range(of: "\n\n")
+        let chosen: Range<String.Index>?
+        switch (crlfRange, lfRange) {
+        case let (a?, b?):
+            chosen = a.lowerBound <= b.lowerBound ? a : b
+        case let (a?, nil):
+            chosen = a
+        case let (nil, b?):
+            chosen = b
+        case (nil, nil):
+            chosen = nil
+        }
+        guard let range = chosen else { return nil }
+        return (String(text[..<range.lowerBound]), String(text[range.upperBound...]))
+    }
+
+    private static func parseHTTPStatusCode(_ statusLine: String) -> Int? {
+        let tokens = statusLine.split(separator: " ")
+        guard tokens.count >= 2, tokens[0].uppercased().hasPrefix("HTTP/") else {
+            return nil
+        }
+        return Int(tokens[1])
+    }
+}
+
 enum DriveQueryBuilder {
     private static let audioExtensionsForQuery = ["mp3", "m4a", "flac", "wav", "aac", "aiff", "alac"]
 
@@ -1205,9 +1378,15 @@ final class GoogleDriveService: DriveAudioResolving {
         let metadata = await AudioMetadataExtractor.extract(from: offlineURL)
         let artworkPath = saveArtworkIfPresent(metadata.artworkData, trackID: "gdrive-\(item.id)")
 
+        let matchedDriveAlbum = driveItemDetails(forFileID: item.id)
+        let matchedAlbumDateAdded = matchedDriveAlbum.flatMap { details in
+            driveAlbums.first(where: { $0.id == details.albumID })?.dateAdded
+        }
         let preservedDateAdded = item.dateAdded
-            ?? driveItem(forFileID: item.id)?.item.dateAdded
+            ?? matchedDriveAlbum?.item.dateAdded
             ?? item.modifiedTime
+            ?? matchedDriveAlbum?.item.modifiedTime
+            ?? matchedAlbumDateAdded
             ?? Date()
         var track = item.toTrack(
             albumName: albumName,
@@ -1791,6 +1970,206 @@ final class GoogleDriveService: DriveAudioResolving {
         } catch let DriveError.apiError(statusCode, _) where statusCode == 404 {
             return
         }
+    }
+
+    /// Ensures public unlisted read permission (`allowFileDiscovery: false`) on multiple Drive files
+    /// using Google Drive API v3 `multipart/mixed` batch requests (chunked up to `DriveBatchHTTP.maxBatchSize`).
+    /// Returns `[fileId: madePublicByApp]` where `true` means FFmini Music added the permission and
+    /// `false` means the file already had an `"anyone"` permission.
+    func ensurePublicReadPermissions(
+        fileIds: [String],
+        onProgress: (@MainActor (Int, Int) -> Void)? = nil
+    ) async throws -> [String: Bool] {
+        var seen = Set<String>()
+        let uniqueIDs = fileIds.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !uniqueIDs.isEmpty else { return [:] }
+
+        if uniqueIDs.count == 1 {
+            let fileId = uniqueIDs[0]
+            let madePublic = try await ensurePublicReadPermission(fileId: fileId)
+            onProgress?(1, 1)
+            return [fileId: madePublic]
+        }
+
+        let permissionPayload: [String: Any] = [
+            "type": "anyone",
+            "role": "reader",
+            "allowFileDiscovery": false
+        ]
+        let permissionBody = try JSONSerialization.data(withJSONObject: permissionPayload)
+
+        var results: [String: Bool] = [:]
+        results.reserveCapacity(uniqueIDs.count)
+        let batchSize = DriveBatchHTTP.maxBatchSize
+        var completedCount = 0
+
+        for start in stride(from: 0, to: uniqueIDs.count, by: batchSize) {
+            let end = min(start + batchSize, uniqueIDs.count)
+            let chunk = Array(uniqueIDs[start..<end])
+
+            // Step 1: Check existing permissions in one batch GET call.
+            let getRequests: [DriveBatchHTTP.SubRequest] = chunk.enumerated().map { idx, fileId in
+                let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+                return DriveBatchHTTP.SubRequest(
+                    contentID: "get-\(idx)",
+                    method: "GET",
+                    pathAndQuery: "/drive/v3/files/\(encodedID)/permissions?fields=permissions(id,type,role)&supportsAllDrives=true"
+                )
+            }
+
+            let getResponses = try await executeBatchRequests(getRequests)
+            var needsPublicPermission: [String] = []
+            needsPublicPermission.reserveCapacity(chunk.count)
+
+            for (idx, fileId) in chunk.enumerated() {
+                if let res = getResponses["get-\(idx)"],
+                   (200...299).contains(res.statusCode),
+                   let decoded = try? JSONDecoder().decode(DrivePermissionListResponse.self, from: res.body),
+                   (decoded.permissions ?? []).contains(where: { $0.type?.lowercased() == "anyone" }) {
+                    results[fileId] = false
+                } else {
+                    needsPublicPermission.append(fileId)
+                }
+            }
+
+            // Step 2: Create public read permission for files that aren't already public in one batch POST call.
+            if !needsPublicPermission.isEmpty {
+                let postRequests: [DriveBatchHTTP.SubRequest] = needsPublicPermission.enumerated().map { idx, fileId in
+                    let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+                    return DriveBatchHTTP.SubRequest(
+                        contentID: "post-\(idx)",
+                        method: "POST",
+                        pathAndQuery: "/drive/v3/files/\(encodedID)/permissions?supportsAllDrives=true",
+                        body: permissionBody,
+                        contentType: "application/json; charset=UTF-8"
+                    )
+                }
+
+                let postResponses = try await executeBatchRequests(postRequests)
+                var retryFileIDs: [String] = []
+
+                for (idx, fileId) in needsPublicPermission.enumerated() {
+                    guard let res = postResponses["post-\(idx)"] else {
+                        retryFileIDs.append(fileId)
+                        continue
+                    }
+                    if (200...299).contains(res.statusCode) {
+                        results[fileId] = true
+                    } else if res.statusCode == 429 || res.statusCode >= 500 {
+                        retryFileIDs.append(fileId)
+                    } else {
+                        throw Self.parseAPIError(statusCode: res.statusCode, data: res.body)
+                    }
+                }
+
+                for retryID in retryFileIDs {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    results[retryID] = try await ensurePublicReadPermission(fileId: retryID)
+                }
+            }
+
+            completedCount += chunk.count
+            onProgress?(completedCount, uniqueIDs.count)
+        }
+
+        return results
+    }
+
+    /// Best-effort removal of `"anyoneWithLink"` public permissions across multiple Drive files
+    /// using Google Drive API v3 `multipart/mixed` batch requests.
+    func removePublicReadPermissions(
+        fileIds: [String],
+        onProgress: (@MainActor (Int, Int) -> Void)? = nil
+    ) async {
+        var seen = Set<String>()
+        let uniqueIDs = fileIds.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !uniqueIDs.isEmpty else { return }
+
+        if uniqueIDs.count == 1 {
+            try? await removePublicReadPermission(fileId: uniqueIDs[0])
+            onProgress?(1, 1)
+            return
+        }
+
+        let batchSize = DriveBatchHTTP.maxBatchSize
+        var completedCount = 0
+
+        for start in stride(from: 0, to: uniqueIDs.count, by: batchSize) {
+            let end = min(start + batchSize, uniqueIDs.count)
+            let chunk = Array(uniqueIDs[start..<end])
+
+            let deleteRequests: [DriveBatchHTTP.SubRequest] = chunk.enumerated().map { idx, fileId in
+                let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+                return DriveBatchHTTP.SubRequest(
+                    contentID: "del-\(idx)",
+                    method: "DELETE",
+                    pathAndQuery: "/drive/v3/files/\(encodedID)/permissions/anyoneWithLink?supportsAllDrives=true"
+                )
+            }
+
+            if let responses = try? await executeBatchRequests(deleteRequests) {
+                for (idx, fileId) in chunk.enumerated() {
+                    let status = responses["del-\(idx)"]?.statusCode
+                    if status == nil || status == 429 || (status ?? 0) >= 500 {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        try? await removePublicReadPermission(fileId: fileId)
+                    }
+                }
+            } else {
+                for fileId in chunk {
+                    try? await removePublicReadPermission(fileId: fileId)
+                }
+            }
+
+            completedCount += chunk.count
+            onProgress?(completedCount, uniqueIDs.count)
+        }
+    }
+
+    private func executeBatchRequests(
+        _ subRequests: [DriveBatchHTTP.SubRequest],
+        allowRetry: Bool = true
+    ) async throws -> [String: DriveBatchHTTP.SubResponse] {
+        guard !subRequests.isEmpty else { return [:] }
+
+        let token = try await validAccessToken()
+        let boundary = "ffmini-batch-\(UUID().uuidString)"
+        let multipartBody = DriveBatchHTTP.buildMultipartBody(requests: subRequests, boundary: boundary)
+
+        var request = URLRequest(url: DriveBatchHTTP.endpointURL)
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 90
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("multipart/mixed; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.httpBody = multipartBody
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw DriveError.invalidResponse
+        }
+
+        if http.statusCode == 401 && allowRetry {
+            return try await executeBatchRequests(subRequests, allowRetry: false)
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            throw Self.parseAPIError(statusCode: http.statusCode, data: data)
+        }
+
+        guard let responseBoundary = DriveBatchHTTP.extractBoundary(
+            fromContentType: http.value(forHTTPHeaderField: "Content-Type")
+        ) else {
+            throw DriveError.invalidResponse
+        }
+
+        let parsed = DriveBatchHTTP.parseMultipartResponse(data: data, boundary: responseBoundary)
+        var byContentID: [String: DriveBatchHTTP.SubResponse] = [:]
+        byContentID.reserveCapacity(parsed.count)
+        for item in parsed where !item.contentID.isEmpty {
+            byContentID[item.contentID] = item
+        }
+        return byContentID
     }
 
     /// Finds an app-created folder by exact name under `parentFolderId` (default `"root"`), or creates it.

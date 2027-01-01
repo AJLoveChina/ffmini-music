@@ -65,6 +65,7 @@ final class MusicShareService {
     private(set) var currentManifest: SharedMusicManifest?
     private(set) var isLoading = false
     private(set) var isSaving = false
+    private(set) var removingTrackIDs: Set<String> = []
     private(set) var statusMessage: String?
     var errorMessage: String?
 
@@ -197,27 +198,37 @@ final class MusicShareService {
         )
         let selectedIDs = Set(uniqueItems.map(\.id))
 
-        // 1. Set public link permission (`allowFileDiscovery: false`) on each selected Drive track.
+        // 1. Set public link permission (`allowFileDiscovery: false`) in batch on selected Drive tracks.
+        let initialShareText = uniqueItems.count == 1
+            ? "Sharing 1 track..."
+            : "Sharing \(uniqueItems.count) tracks..."
+        statusMessage = initialShareText
+        onStatus?(initialShareText)
+
+        let permissionResults = try await driveService.ensurePublicReadPermissions(
+            fileIds: uniqueItems.map(\.id)
+        ) { completed, total in
+            let progressText = total > DriveBatchHTTP.maxBatchSize
+                ? "Sharing tracks (\(completed) of \(total))..."
+                : "Sharing \(total) \(total == 1 ? "track" : "tracks")..."
+            self.statusMessage = progressText
+            onStatus?(progressText)
+        }
+
         var manifestTracks: [SharedTrackItem] = []
         manifestTracks.reserveCapacity(uniqueItems.count)
 
-        for (index, item) in uniqueItems.enumerated() {
-            let progressText = "Sharing track \(index + 1) of \(uniqueItems.count)..."
-            statusMessage = progressText
-            onStatus?(progressText)
-
+        for item in uniqueItems {
             let madePublicByApp: Bool
             if let existing = previousTracksByID[item.id] {
-                _ = try await driveService.ensurePublicReadPermission(fileId: item.id)
                 madePublicByApp = existing.madePublicByApp ?? true
             } else {
-                madePublicByApp = try await driveService.ensurePublicReadPermission(fileId: item.id)
+                madePublicByApp = permissionResults[item.id] ?? true
             }
-
             manifestTracks.append(SharedTrackItem(from: item, madePublicByApp: madePublicByApp))
         }
 
-        // 2. Revert tracks removed from the sharing group back to private if FFmini Music made them public.
+        // 2. Revert tracks removed from the sharing group back to private in batch if FFmini Music made them public.
         let removedAppSharedIDs = previousTracksByID.values
             .filter { !selectedIDs.contains($0.id) && ($0.madePublicByApp ?? true) }
             .map(\.id)
@@ -226,9 +237,7 @@ final class MusicShareService {
             let revertText = "Updating permissions for removed tracks..."
             statusMessage = revertText
             onStatus?(revertText)
-            for removedID in removedAppSharedIDs {
-                try? await driveService.removePublicReadPermission(fileId: removedID)
-            }
+            await driveService.removePublicReadPermissions(fileIds: removedAppSharedIDs)
         }
 
         // 3. Upload / update `share.json` inside `FFmini Music Shares` in User A's Drive.
@@ -359,9 +368,11 @@ final class MusicShareService {
         }
 
         isSaving = true
+        removingTrackIDs.insert(trackID)
         errorMessage = nil
         statusMessage = "Removing track..."
         defer {
+            removingTrackIDs.remove(trackID)
             isSaving = false
             statusMessage = nil
         }
@@ -432,12 +443,20 @@ final class MusicShareService {
             try? await driveService.deleteDriveFile(fileId: manifestFileId)
         }
 
-        // 3. Revert audio tracks made public by FFmini Music back to private (best-effort).
+        // 3. Revert audio tracks made public by FFmini Music back to private in batch (best-effort).
         if let tracks = manifestToStop?.tracks {
             let tracksToPrivatize = tracks.filter { $0.madePublicByApp ?? true }
-            for (index, track) in tracksToPrivatize.enumerated() {
-                statusMessage = "Setting track \(index + 1) of \(tracksToPrivatize.count) back to private..."
-                try? await driveService.removePublicReadPermission(fileId: track.id)
+            if !tracksToPrivatize.isEmpty {
+                statusMessage = tracksToPrivatize.count == 1
+                    ? "Setting track back to private..."
+                    : "Setting \(tracksToPrivatize.count) tracks back to private..."
+                await driveService.removePublicReadPermissions(
+                    fileIds: tracksToPrivatize.map(\.id)
+                ) { completed, total in
+                    if total > DriveBatchHTTP.maxBatchSize {
+                        self.statusMessage = "Setting tracks back to private (\(completed) of \(total))..."
+                    }
+                }
             }
         }
 

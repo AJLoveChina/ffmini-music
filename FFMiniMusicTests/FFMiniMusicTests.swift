@@ -1658,6 +1658,99 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(combined.map(\.id), ["local-new", "gdrive-drive-new", "local-old"])
     }
 
+    func testLibraryTrackOrderDoesNotChangeWhenDriveTrackIsDownloadedOrEvicted() {
+        let topDate = Date(timeIntervalSince1970: 1_750_001_000)
+        // Simulate whole-second ISO8601 reload where all Drive items share the exact same dateAdded.
+        let batchDate = Date(timeIntervalSince1970: 1_750_000_500)
+        let bottomDate = Date(timeIntervalSince1970: 1_750_000_100)
+        let laterDownloadTime = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let topLocal = Track(id: "local-top", title: "Top Local", source: .localFile, dateAdded: topDate)
+        let bottomLocal = Track(id: "local-bottom", title: "Bottom Local", source: .localFile, dateAdded: bottomDate)
+
+        let driveItems = (1...5).map { idx in
+            DriveItem(
+                id: "d\(idx)",
+                name: "0\(idx) Song.mp3",
+                mimeType: "audio/mpeg",
+                size: 4_000_000,
+                modifiedTime: batchDate,
+                fileExtension: "mp3",
+                dateAdded: batchDate
+            )
+        }
+        let driveAlbum = DriveAlbum(
+            id: "picker-1",
+            name: "Google Drive Music",
+            items: driveItems,
+            dateAdded: batchDate,
+            lastRefreshed: batchDate
+        )
+
+        let expectedOrder = ["local-top", "gdrive-d1", "gdrive-d2", "gdrive-d3", "gdrive-d4", "gdrive-d5", "local-bottom"]
+
+        // 1. Before downloading any Drive tracks.
+        let initial = LibraryTrackCatalog.combinedTracks(
+            localTracks: [topLocal, bottomLocal],
+            driveAlbums: [driveAlbum],
+            offlinePathProvider: { _ in nil }
+        )
+        XCTAssertEqual(initial.map(\.id), expectedOrder)
+
+        // 2. Download track d4 (inserted at index 0 of localTracks with a much newer download timestamp & rich metadata).
+        let downloadedD4 = Track(
+            id: "gdrive-d4",
+            title: "Song Four (ID3)",
+            artist: "Artist Four",
+            album: "",
+            duration: 214,
+            source: .googleDrive,
+            localRelativePath: "DriveOffline/d4.mp3",
+            driveFileId: "d4",
+            fileExtension: "mp3",
+            dateAdded: laterDownloadTime
+        )
+        let afterD4Download = LibraryTrackCatalog.combinedTracks(
+            localTracks: [downloadedD4, topLocal, bottomLocal],
+            driveAlbums: [driveAlbum],
+            offlinePathProvider: { $0 == "d4" ? "DriveOffline/d4.mp3" : nil }
+        )
+        XCTAssertEqual(afterD4Download.map(\.id), expectedOrder)
+        XCTAssertEqual(afterD4Download[4].title, "Song Four (ID3)")
+        XCTAssertEqual(afterD4Download[4].artist, "Artist Four")
+        XCTAssertEqual(afterD4Download[4].duration, 214)
+        XCTAssertEqual(afterD4Download[4].album, "Google Drive Music")
+        XCTAssertEqual(afterD4Download[4].localRelativePath, "DriveOffline/d4.mp3")
+
+        // 3. Download track d2 as well -> order stays completely unchanged.
+        let downloadedD2 = Track(
+            id: "gdrive-d2",
+            title: "Song Two (ID3)",
+            artist: "Artist Two",
+            duration: 188,
+            source: .googleDrive,
+            localRelativePath: "DriveOffline/d2.mp3",
+            driveFileId: "d2",
+            fileExtension: "mp3",
+            dateAdded: laterDownloadTime.addingTimeInterval(60)
+        )
+        let afterD2Download = LibraryTrackCatalog.combinedTracks(
+            localTracks: [downloadedD2, downloadedD4, topLocal, bottomLocal],
+            driveAlbums: [driveAlbum],
+            offlinePathProvider: { ($0 == "d2" || $0 == "d4") ? "DriveOffline/\($0).mp3" : nil }
+        )
+        XCTAssertEqual(afterD2Download.map(\.id), expectedOrder)
+
+        // 4. Evict d4 from cache -> order still stays completely unchanged.
+        let afterD4Eviction = LibraryTrackCatalog.combinedTracks(
+            localTracks: [downloadedD2, topLocal, bottomLocal],
+            driveAlbums: [driveAlbum],
+            offlinePathProvider: { $0 == "d2" ? "DriveOffline/d2.mp3" : nil }
+        )
+        XCTAssertEqual(afterD4Eviction.map(\.id), expectedOrder)
+        XCTAssertNil(afterD4Eviction[4].localRelativePath)
+    }
+
     @MainActor
     func testPlaybackStatePersistsAndRestoresLazilyWithoutWakingAudio() {
         let suiteName = "ffmini.test.playback.restore.\(UUID().uuidString)"
@@ -2545,6 +2638,141 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(MusicShareService.resolvedUploadFilename(for: noExtTrack), "Demo Track.mp3")
     }
 
+    func testDriveBatchHTTPBuildAndParseMultipartResponses() throws {
+        let postBody = Data(#"{"allowFileDiscovery":false,"role":"reader","type":"anyone"}"#.utf8)
+        let requests = [
+            DriveBatchHTTP.SubRequest(
+                contentID: "get-0",
+                method: "GET",
+                pathAndQuery: "/drive/v3/files/file-1/permissions?fields=permissions(id,type,role)&supportsAllDrives=true"
+            ),
+            DriveBatchHTTP.SubRequest(
+                contentID: "post-1",
+                method: "POST",
+                pathAndQuery: "/drive/v3/files/file-2/permissions?supportsAllDrives=true",
+                body: postBody,
+                contentType: "application/json; charset=UTF-8"
+            )
+        ]
+
+        let multipart = DriveBatchHTTP.buildMultipartBody(requests: requests, boundary: "test-boundary")
+        let multipartString = try XCTUnwrap(String(data: multipart, encoding: .utf8))
+        XCTAssertTrue(multipartString.contains("--test-boundary\r\n"))
+        XCTAssertTrue(multipartString.contains("Content-ID: <get-0>\r\n"))
+        XCTAssertTrue(multipartString.contains("GET /drive/v3/files/file-1/permissions"))
+        XCTAssertTrue(multipartString.contains("Content-ID: <post-1>\r\n"))
+        XCTAssertTrue(multipartString.contains("POST /drive/v3/files/file-2/permissions"))
+        XCTAssertTrue(multipartString.contains("--test-boundary--\r\n"))
+
+        XCTAssertEqual(
+            DriveBatchHTTP.extractBoundary(fromContentType: #"multipart/mixed; boundary="batch_abc123""#),
+            "batch_abc123"
+        )
+        XCTAssertEqual(
+            DriveBatchHTTP.extractBoundary(fromContentType: "multipart/mixed; boundary=batch_plain_999"),
+            "batch_plain_999"
+        )
+        XCTAssertEqual(DriveBatchHTTP.normalizeResponseContentID("<response-get-0>"), "get-0")
+        XCTAssertEqual(DriveBatchHTTP.normalizeResponseContentID("response-post-1"), "post-1")
+        XCTAssertEqual(DriveBatchHTTP.normalizeResponseContentID("del-2"), "del-2")
+
+        let responsePayload = """
+        --batch_resp_1\r
+        Content-Type: application/http\r
+        Content-ID: <response-get-0>\r
+        \r
+        HTTP/1.1 200 OK\r
+        Content-Type: application/json; charset=UTF-8\r
+        \r
+        {"permissions":[{"id":"anyoneWithLink","type":"anyone","role":"reader"}]}\r
+        --batch_resp_1\r
+        Content-Type: application/http\r
+        Content-ID: response-del-1\r
+        \r
+        HTTP/1.1 204 No Content\r
+        \r
+        --batch_resp_1\r
+        Content-Type: application/http\r
+        Content-ID: <response-del-2>\r
+        \r
+        HTTP/1.1 404 Not Found\r
+        Content-Type: application/json\r
+        \r
+        {"error":{"code":404,"message":"Permission not found"}}\r
+        --batch_resp_1--\r
+        """
+
+        let parsed = DriveBatchHTTP.parseMultipartResponse(
+            data: Data(responsePayload.utf8),
+            boundary: "batch_resp_1"
+        )
+        XCTAssertEqual(parsed.count, 3)
+        XCTAssertEqual(parsed[0].contentID, "get-0")
+        XCTAssertEqual(parsed[0].statusCode, 200)
+        XCTAssertTrue(String(data: parsed[0].body, encoding: .utf8)?.contains("anyoneWithLink") == true)
+        XCTAssertEqual(parsed[1].contentID, "del-1")
+        XCTAssertEqual(parsed[1].statusCode, 204)
+        XCTAssertEqual(parsed[2].contentID, "del-2")
+        XCTAssertEqual(parsed[2].statusCode, 404)
+    }
+
+    @MainActor
+    func testDriveBatchPermissionsChunksLargeTrackLists() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-batch-chunk-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        var batchCallCount = 0
+        var createdIDs = Set<String>()
+        var deletedIDs = Set<String>()
+
+        MockDriveURLProtocol.handler = { request in
+            let url = request.url!
+            guard request.httpMethod == "POST", url.path == "/batch/drive/v3" else {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            batchCallCount += 1
+            return Self.handleMockDriveBatchRequest(
+                request: request,
+                alreadyPublicPredicate: { $0 == "file-0" || $0 == "file-52" },
+                onCreatedPermission: { createdIDs.insert($0) },
+                onDeletedPermission: { deletedIDs.insert($0) }
+            )
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let drive = GoogleDriveService(
+            cacheDirectory: tempRoot.appendingPathComponent("Cache", isDirectory: true),
+            documentsDirectory: tempRoot,
+            session: mockSession,
+            accessTokenProvider: { "mock-access-token" }
+        )
+
+        // 55 files (> maxBatchSize of 50) -> 2 GET batches + 2 POST batches = 4 batch calls total (vs 110 single calls).
+        let fileIDs = (0..<55).map { "file-\($0)" }
+        let results = try await drive.ensurePublicReadPermissions(fileIds: fileIDs)
+        XCTAssertEqual(batchCallCount, 4)
+        XCTAssertEqual(results.count, 55)
+        XCTAssertEqual(results["file-0"], false)
+        XCTAssertEqual(results["file-52"], false)
+        XCTAssertEqual(results["file-1"], true)
+        XCTAssertEqual(results["file-54"], true)
+        XCTAssertEqual(createdIDs.count, 53)
+        XCTAssertFalse(createdIDs.contains("file-0"))
+        XCTAssertFalse(createdIDs.contains("file-52"))
+
+        // Batch DELETE of 55 files -> 2 DELETE batches (50 + 5).
+        batchCallCount = 0
+        await drive.removePublicReadPermissions(fileIds: fileIDs)
+        XCTAssertEqual(batchCallCount, 2)
+        XCTAssertEqual(deletedIDs.count, 55)
+    }
+
     @MainActor
     func testMusicShareServiceSaveAndStopSharingPreservesPreexistingPublicFiles() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
@@ -2558,6 +2786,7 @@ final class FFMiniMusicTests: XCTestCase {
 
         var deletedPermissionFileIDs: [String] = []
         var createdPermissionFileIDs: [String] = []
+        var batchEndpointCallCount = 0
         var deletedBackendShare = false
         var deletedManifestFileID: String?
 
@@ -2566,7 +2795,17 @@ final class FFMiniMusicTests: XCTestCase {
             let path = url.path
             let method = request.httpMethod ?? "GET"
 
-            // Permissions list check: track-already-public already has `anyone`, track-private does not.
+            if method == "POST", path == "/batch/drive/v3" {
+                batchEndpointCallCount += 1
+                return Self.handleMockDriveBatchRequest(
+                    request: request,
+                    alreadyPublicPredicate: { $0.contains("track-already-public") },
+                    onCreatedPermission: { createdPermissionFileIDs.append($0) },
+                    onDeletedPermission: { deletedPermissionFileIDs.append($0) }
+                )
+            }
+
+            // Single-file permission calls (e.g. manifest-file-999 or single-track privatization).
             if method == "GET", path.hasSuffix("/permissions") {
                 let isAlreadyPublic = path.contains("track-already-public")
                 let body = isAlreadyPublic
@@ -2649,6 +2888,7 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(record.hashId, "hash1234567890ab")
         XCTAssertTrue(shareService.isSharingActive)
         XCTAssertEqual(shareService.activeSharedTrackCount, 2)
+        XCTAssertGreaterThanOrEqual(batchEndpointCallCount, 2)
         XCTAssertTrue(createdPermissionFileIDs.contains("track-private"))
         XCTAssertFalse(createdPermissionFileIDs.contains("track-already-public"))
         XCTAssertTrue(createdPermissionFileIDs.contains("manifest-file-999"))
@@ -2678,6 +2918,15 @@ final class FFMiniMusicTests: XCTestCase {
             let url = request.url!
             let path = url.path
             let method = request.httpMethod ?? "GET"
+
+            if method == "POST", path == "/batch/drive/v3" {
+                return Self.handleMockDriveBatchRequest(
+                    request: request,
+                    alreadyPublicPredicate: { $0.contains("track-already-public") },
+                    onCreatedPermission: { _ in },
+                    onDeletedPermission: { deletedPermissionFileIDs.append($0) }
+                )
+            }
 
             if method == "GET", path.hasSuffix("/permissions") {
                 let isAlreadyPublic = path.contains("track-already-public")
@@ -2742,12 +2991,123 @@ final class FFMiniMusicTests: XCTestCase {
 
         _ = try await shareService.saveShare(name: "Morning Commute", selectedItems: tracks)
         XCTAssertEqual(shareService.activeSharedTrackCount, 2)
+        XCTAssertTrue(shareService.removingTrackIDs.isEmpty)
 
         let updated = try await shareService.removeSharedTrack(id: "track-private")
         XCTAssertEqual(updated.trackCount, 1)
         XCTAssertEqual(shareService.activeSharedTrackCount, 1)
+        XCTAssertTrue(shareService.removingTrackIDs.isEmpty)
         XCTAssertEqual(shareService.currentManifest?.tracks.map(\.id), ["track-already-public"])
         XCTAssertEqual(deletedPermissionFileIDs, ["track-private"])
+    }
+
+    // MARK: - Mock Drive Batch Helper
+
+    private static func readRequestBody(_ request: URLRequest) -> Data {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count > 0 {
+                result.append(buffer, count: count)
+            } else {
+                break
+            }
+        }
+        return result
+    }
+
+    private static func handleMockDriveBatchRequest(
+        request: URLRequest,
+        alreadyPublicPredicate: (String) -> Bool,
+        onCreatedPermission: (String) -> Void,
+        onDeletedPermission: (String) -> Void
+    ) -> (HTTPURLResponse, Data) {
+        let url = request.url!
+        let contentType = request.value(forHTTPHeaderField: "Content-Type")
+        guard let reqBoundary = DriveBatchHTTP.extractBoundary(fromContentType: contentType) else {
+            return (HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let bodyData = readRequestBody(request)
+        let bodyString = String(data: bodyData, encoding: .utf8) ?? ""
+        let parts = bodyString.components(separatedBy: "--\(reqBoundary)")
+        let responseBoundary = "mock_batch_resp_\(UUID().uuidString)"
+        var responseData = Data()
+
+        for rawPart in parts {
+            let trimmed = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == "--" { continue }
+
+            let sections = trimmed.components(separatedBy: "\r\n\r\n")
+            guard sections.count >= 2 else { continue }
+
+            var contentID = ""
+            for line in sections[0].components(separatedBy: .newlines) {
+                let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.lowercased().hasPrefix("content-id:") {
+                    contentID = DriveBatchHTTP.normalizeResponseContentID(
+                        String(clean.dropFirst("content-id:".count))
+                    )
+                }
+            }
+
+            let innerLines = sections[1].components(separatedBy: .newlines)
+            guard let reqLine = innerLines.first?.trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
+            let tokens = reqLine.split(separator: " ")
+            guard tokens.count >= 2 else { continue }
+            let subMethod = String(tokens[0])
+            let subPathWithQuery = String(tokens[1])
+            let subPath = subPathWithQuery.split(separator: "?").first.map(String.init) ?? subPathWithQuery
+            let pathSegments = subPath.split(separator: "/").map(String.init)
+
+            var statusLine = "HTTP/1.1 404 Not Found"
+            var innerJSON = ""
+
+            if subMethod == "GET", subPath.hasSuffix("/permissions"), pathSegments.count >= 2 {
+                let fileID = pathSegments[pathSegments.count - 2]
+                statusLine = "HTTP/1.1 200 OK"
+                innerJSON = alreadyPublicPredicate(fileID)
+                    ? #"{"permissions":[{"id":"anyoneWithLink","type":"anyone","role":"reader"}]}"#
+                    : #"{"permissions":[{"id":"owner","type":"user","role":"owner"}]}"#
+            } else if subMethod == "POST", subPath.hasSuffix("/permissions"), pathSegments.count >= 2 {
+                let fileID = pathSegments[pathSegments.count - 2]
+                onCreatedPermission(fileID)
+                statusLine = "HTTP/1.1 200 OK"
+                innerJSON = #"{"id":"anyoneWithLink"}"#
+            } else if subMethod == "DELETE", subPath.hasSuffix("/permissions/anyoneWithLink"), pathSegments.count >= 3 {
+                let fileID = pathSegments[pathSegments.count - 3]
+                onDeletedPermission(fileID)
+                statusLine = "HTTP/1.1 204 No Content"
+                innerJSON = ""
+            }
+
+            responseData.append(Data("--\(responseBoundary)\r\n".utf8))
+            responseData.append(Data("Content-Type: application/http\r\n".utf8))
+            responseData.append(Data("Content-ID: <response-\(contentID)>\r\n\r\n".utf8))
+            responseData.append(Data("\(statusLine)\r\n".utf8))
+            if !innerJSON.isEmpty {
+                responseData.append(Data("Content-Type: application/json; charset=UTF-8\r\n\r\n".utf8))
+                responseData.append(Data("\(innerJSON)\r\n".utf8))
+            } else {
+                responseData.append(Data("\r\n".utf8))
+            }
+        }
+        responseData.append(Data("--\(responseBoundary)--\r\n".utf8))
+
+        let httpResponse = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "multipart/mixed; boundary=\(responseBoundary)"]
+        )!
+        return (httpResponse, responseData)
     }
 }
 

@@ -545,8 +545,22 @@ struct LibraryView: View {
                     .listRowBackground(Color.clear)
                 } else {
                     ForEach(filteredTracks) { track in
-                        libraryTrackRow(for: track)
-                            .id(track.id)
+                        LibraryTrackRowCell(
+                            track: track,
+                            isSelectingForDownload: isSelectingForDownload,
+                            isSelectedForDownload: selectedDownloadTrackIDs.contains(track.id),
+                            isNewlyAddedHighlighted: isNewlyAddedHighlightLit && newlyAddedTrackIDs.contains(track.id),
+                            onPlay: {
+                                player.play(track: track, in: filteredTracks)
+                            },
+                            onToggleDownloadSelection: {
+                                toggleTrackSelection(track.id)
+                            },
+                            onDelete: {
+                                moveTrackToDeleted(track)
+                            }
+                        )
+                        .id(track.id)
                     }
                 }
 
@@ -575,57 +589,6 @@ struct LibraryView: View {
                         .padding(20)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func libraryTrackRow(for track: Track) -> some View {
-        let driveFileId = track.driveFileId
-        let isOfflineAvailable = track.localRelativePath != nil
-            || (driveFileId.map { driveService.isAvailableOffline(fileId: $0) } ?? false)
-        let isDownloadableDrive = track.source == .googleDrive && !isOfflineAvailable
-        let isCached = driveFileId.map { driveService.isCached(fileId: $0) } ?? false
-        let downloadProgress = driveFileId.flatMap { driveService.activeDownloads[$0] }
-        let isSelectedForDownload = selectedDownloadTrackIDs.contains(track.id)
-        let isHighlighted = isNewlyAddedHighlightLit && newlyAddedTrackIDs.contains(track.id)
-
-        Button {
-            if isSelectingForDownload {
-                if isDownloadableDrive {
-                    toggleTrackSelection(track.id)
-                }
-            } else {
-                player.play(track: track, in: filteredTracks)
-            }
-        } label: {
-            TrackRowView(
-                track: track,
-                isCurrentTrack: player.currentTrack?.id == track.id,
-                isPlaying: player.isPlaying,
-                isLoading: player.isLoading && player.currentTrack?.id == track.id,
-                showAlbumInSubtitle: false,
-                isCached: isCached,
-                downloadProgress: downloadProgress,
-                isSelectionMode: isSelectingForDownload,
-                isSelectable: isDownloadableDrive,
-                isSelected: isSelectedForDownload,
-                isNewlyAddedHighlighted: isHighlighted
-            )
-            .equatable()
-        }
-        .buttonStyle(.plain)
-        .disabled(isSelectingForDownload && !isDownloadableDrive)
-        .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
-        .listRowSeparator(.hidden)
-        .listRowBackground(Color.clear)
-        .swipeActions(edge: .trailing, allowsFullSwipe: !isSelectingForDownload) {
-            if !isSelectingForDownload {
-                Button(role: .destructive) {
-                    moveTrackToDeleted(track)
-                } label: {
-                    Label("Delete", systemImage: "trash")
                 }
             }
         }
@@ -704,7 +667,7 @@ struct LibraryView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text("Copies keyword for Drive search")
+                    Text("Auto-copies search keyword to paste")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1009,6 +972,74 @@ struct LibraryView: View {
             } catch {
                 alertTitle = "Refresh Failed"
                 alertMessage = "Couldn't refresh \"\(album.name)\": \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+/// Dedicated row view so each visible `List` cell directly observes `AudioPlayerService`
+/// and `GoogleDriveService` via `@Observable` without forcing the entire Library list to re-diff.
+private struct LibraryTrackRowCell: View {
+    let track: Track
+    let isSelectingForDownload: Bool
+    let isSelectedForDownload: Bool
+    let isNewlyAddedHighlighted: Bool
+    let onPlay: () -> Void
+    let onToggleDownloadSelection: () -> Void
+    let onDelete: () -> Void
+
+    @Environment(AudioPlayerService.self) private var player
+    @Environment(GoogleDriveService.self) private var driveService
+
+    var body: some View {
+        let isCurrentTrack = player.currentTrack?.id == track.id
+        let isPlaying = isCurrentTrack ? player.isPlaying : false
+        let isLoading = isCurrentTrack ? player.isLoading : false
+        let driveFileId = track.driveFileId
+        let isOfflineDownloaded = track.localRelativePath != nil
+            || (driveFileId.map { driveService.isDownloadedOffline(fileId: $0) } ?? false)
+        let isCached = driveFileId.map { driveService.isCached(fileId: $0) } ?? false
+        let isOfflineAvailable = isOfflineDownloaded || isCached
+        let isDownloadableDrive = track.source == .googleDrive && !isOfflineAvailable
+        let downloadProgress = driveFileId.flatMap { driveService.activeDownloads[$0] }
+
+        Button {
+            if isSelectingForDownload {
+                if isDownloadableDrive {
+                    onToggleDownloadSelection()
+                }
+            } else {
+                onPlay()
+            }
+        } label: {
+            TrackRowView(
+                track: track,
+                isCurrentTrack: isCurrentTrack,
+                isPlaying: isPlaying,
+                isLoading: isLoading,
+                showAlbumInSubtitle: false,
+                isOfflineDownloaded: isOfflineDownloaded,
+                isCached: isCached,
+                downloadProgress: downloadProgress,
+                isSelectionMode: isSelectingForDownload,
+                isSelectable: isDownloadableDrive,
+                isSelected: isSelectedForDownload,
+                isNewlyAddedHighlighted: isNewlyAddedHighlighted
+            )
+            .equatable()
+        }
+        .buttonStyle(.plain)
+        .disabled(isSelectingForDownload && !isDownloadableDrive)
+        .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .swipeActions(edge: .trailing, allowsFullSwipe: !isSelectingForDownload) {
+            if !isSelectingForDownload {
+                Button(role: .destructive) {
+                    onDelete()
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
             }
         }
     }

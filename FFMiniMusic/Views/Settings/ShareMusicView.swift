@@ -1,6 +1,13 @@
 import SwiftUI
 import UIKit
 
+struct ShareSelectableTrack: Identifiable {
+    let driveItem: DriveItem
+    let track: Track
+
+    var id: String { driveItem.id }
+}
+
 struct ShareMusicView: View {
     @Environment(GoogleAuthService.self) private var googleAuth
     @Environment(GoogleDriveService.self) private var driveService
@@ -17,17 +24,46 @@ struct ShareMusicView: View {
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var actionError: String?
 
-    private var availableDriveItems: [DriveItem] {
-        var seen = Set<String>()
-        var result: [DriveItem] = []
+    private var libraryDriveTracks: [Track] {
+        LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: driveService.driveAlbums,
+            deletedTrackIDs: library.deletedTrackIDs,
+            offlinePathProvider: { driveService.offlineRelativePath(forFileID: $0) }
+        )
+        .filter { $0.source == .googleDrive }
+    }
+
+    private var libraryDriveTracksByFileID: [String: Track] {
+        var map: [String: Track] = [:]
+        map.reserveCapacity(libraryDriveTracks.count)
+        for track in libraryDriveTracks {
+            if let fileId = track.driveFileId, !fileId.isEmpty, map[fileId] == nil {
+                map[fileId] = track
+            }
+        }
+        return map
+    }
+
+    private var availableDriveTracks: [ShareSelectableTrack] {
+        var itemsByID: [String: DriveItem] = [:]
         for album in driveService.driveAlbums {
             for item in album.items where item.isAudio {
-                let trackID = "gdrive-\(item.id)"
-                guard !library.isTrackDeleted(id: trackID) else { continue }
-                if seen.insert(item.id).inserted {
-                    result.append(item)
+                if itemsByID[item.id] == nil {
+                    itemsByID[item.id] = item
                 }
             }
+        }
+
+        var seen = Set<String>()
+        var result: [ShareSelectableTrack] = []
+        for track in libraryDriveTracks {
+            guard let fileId = track.driveFileId,
+                  seen.insert(fileId).inserted,
+                  let item = itemsByID[fileId] else {
+                continue
+            }
+            result.append(ShareSelectableTrack(driveItem: item, track: track))
         }
         return result
     }
@@ -86,7 +122,7 @@ struct ShareMusicView: View {
         }
         .sheet(isPresented: $isPresentingTrackPicker) {
             ShareTrackPickerView(
-                availableItems: availableDriveItems,
+                availableTracks: availableDriveTracks,
                 initialName: shareService.currentShare?.name ?? MusicShareService.defaultGroupName,
                 initialSelectedIDs: Set((shareService.currentManifest?.tracks ?? []).map(\.id)),
                 isEditingExisting: shareService.currentShare != nil
@@ -201,9 +237,9 @@ struct ShareMusicView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.roundedRectangle(radius: 12))
-                    .disabled(availableDriveItems.isEmpty || shareService.isSaving)
+                    .disabled(availableDriveTracks.isEmpty || shareService.isSaving)
 
-                    if availableDriveItems.isEmpty {
+                    if availableDriveTracks.isEmpty {
                         Text("Add songs from Google Drive in the Library tab first. Only Google Drive tracks can be shared.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -269,6 +305,7 @@ struct ShareMusicView: View {
             ? ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
             : nil
         let shortURL = displayShareURL(share.shareUrl)
+        let libraryTrackLookup = libraryDriveTracksByFileID
 
         return List {
             Section {
@@ -375,45 +412,19 @@ struct ShareMusicView: View {
                     Text("\(trackCount) \(trackCount == 1 ? "track" : "tracks") shared")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                        HStack(spacing: 12) {
-                            Text("\(index + 1)")
-                                .font(.caption.weight(.medium).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(minWidth: 20, alignment: .trailing)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(track.displayTitle)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-
-                                HStack(spacing: 4) {
-                                    Text(track.formatBadge)
-                                    if let size = track.formattedSize {
-                                        Text("·")
-                                        Text(size)
-                                    }
-                                }
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            }
-
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.vertical, 1)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button {
+                    ForEach(tracks) { sharedTrack in
+                        let displayTrack = resolvedTrack(for: sharedTrack, lookup: libraryTrackLookup)
+                        SharedTrackRowCell(
+                            sharedTrack: sharedTrack,
+                            displayTrack: displayTrack,
+                            onDelete: {
                                 if tracks.count <= 1 {
                                     showStopSharingConfirmation = true
                                 } else {
-                                    Task { await performRemoveTrack(track) }
+                                    Task { await performRemoveTrack(sharedTrack) }
                                 }
-                            } label: {
-                                Label("Delete", systemImage: "trash")
                             }
-                            .tint(.red)
-                            .disabled(shareService.isSaving)
-                        }
+                        )
                     }
                 }
             } header: {
@@ -426,7 +437,7 @@ struct ShareMusicView: View {
                     .textCase(nil)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.accentColor)
-                    .disabled(availableDriveItems.isEmpty || shareService.isSaving)
+                    .disabled(availableDriveTracks.isEmpty || shareService.isSaving)
                 }
             }
         }
@@ -434,6 +445,25 @@ struct ShareMusicView: View {
         .refreshable {
             await shareService.refreshMyShare()
         }
+    }
+
+    private func resolvedTrack(for sharedTrack: SharedTrackItem, lookup: [String: Track]) -> Track {
+        if let existing = lookup[sharedTrack.id] {
+            return existing
+        }
+        return Track(
+            id: "gdrive-\(sharedTrack.id)",
+            title: sharedTrack.displayTitle,
+            artist: "",
+            album: "",
+            duration: 0,
+            source: .googleDrive,
+            localRelativePath: driveService.offlineRelativePath(forFileID: sharedTrack.id),
+            driveFileId: sharedTrack.id,
+            mimeType: sharedTrack.mimeType,
+            fileExtension: sharedTrack.inferredExtension,
+            fileSize: sharedTrack.size
+        )
     }
 
     private func sharedTracksHeaderTitle(count: Int, totalSizeText: String?) -> String {
@@ -503,13 +533,88 @@ struct ShareMusicView: View {
     }
 }
 
+private struct SharedTrackRowCell: View {
+    let sharedTrack: SharedTrackItem
+    let displayTrack: Track
+    let onDelete: () -> Void
+
+    @Environment(GoogleDriveService.self) private var driveService
+    @Environment(MusicShareService.self) private var shareService
+
+    var body: some View {
+        let isRemoving = shareService.removingTrackIDs.contains(sharedTrack.id)
+        let isOfflineDownloaded = displayTrack.localRelativePath != nil
+            || driveService.isDownloadedOffline(fileId: sharedTrack.id)
+        let isCached = driveService.isCached(fileId: sharedTrack.id)
+
+        HStack(spacing: 12) {
+            TrackSourceIndicatorView(
+                source: .googleDrive,
+                isOfflineDownloaded: isOfflineDownloaded,
+                isCached: isCached
+            )
+            .frame(width: 24, height: 24)
+            .opacity(isRemoving ? 0.5 : 1.0)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayTrack.title)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if let subtitle = displayTrack.listSubtitle(includeAlbum: false) {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .opacity(isRemoving ? 0.5 : 1.0)
+
+            Spacer(minLength: 8)
+
+            if isRemoving {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.red)
+                    Text("Removing...")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.red)
+                }
+                .accessibilityLabel("Removing track")
+            } else if displayTrack.duration > 0 {
+                Text(displayTrack.formattedDuration)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else if let sizeText = displayTrack.formattedFileSize {
+                Text(sizeText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+        .animation(.easeInOut(duration: 0.2), value: isRemoving)
+        .swipeActions(edge: .trailing, allowsFullSwipe: !shareService.isSaving) {
+            Button {
+                onDelete()
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .tint(.red)
+            .disabled(shareService.isSaving)
+        }
+    }
+}
+
 struct ShareTrackPickerView: View {
-    let availableItems: [DriveItem]
+    let availableTracks: [ShareSelectableTrack]
     let initialName: String
     let initialSelectedIDs: Set<String>
     let isEditingExisting: Bool
     let onSaved: (RemoteShareRecord) -> Void
 
+    @Environment(GoogleDriveService.self) private var driveService
     @Environment(MusicShareService.self) private var shareService
     @Environment(\.dismiss) private var dismiss
 
@@ -520,13 +625,13 @@ struct ShareTrackPickerView: View {
     @State private var errorMessage: String?
 
     init(
-        availableItems: [DriveItem],
+        availableTracks: [ShareSelectableTrack],
         initialName: String,
         initialSelectedIDs: Set<String>,
         isEditingExisting: Bool,
         onSaved: @escaping (RemoteShareRecord) -> Void
     ) {
-        self.availableItems = availableItems
+        self.availableTracks = availableTracks
         self.initialName = initialName
         self.initialSelectedIDs = initialSelectedIDs
         self.isEditingExisting = isEditingExisting
@@ -539,20 +644,24 @@ struct ShareTrackPickerView: View {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var filteredItems: [DriveItem] {
-        guard !trimmedQuery.isEmpty else { return availableItems }
-        return availableItems.filter { item in
-            item.displayTitle.localizedCaseInsensitiveContains(trimmedQuery)
-                || item.name.localizedCaseInsensitiveContains(trimmedQuery)
+    private var filteredTracks: [ShareSelectableTrack] {
+        guard !trimmedQuery.isEmpty else { return availableTracks }
+        return availableTracks.filter { entry in
+            entry.track.title.localizedCaseInsensitiveContains(trimmedQuery)
+                || entry.track.artist.localizedCaseInsensitiveContains(trimmedQuery)
+                || entry.track.album.localizedCaseInsensitiveContains(trimmedQuery)
+                || entry.driveItem.name.localizedCaseInsensitiveContains(trimmedQuery)
         }
     }
 
     private var selectedItems: [DriveItem] {
-        availableItems.filter { selectedIDs.contains($0.id) }
+        availableTracks
+            .filter { selectedIDs.contains($0.id) }
+            .map(\.driveItem)
     }
 
     private var allVisibleSelected: Bool {
-        !filteredItems.isEmpty && filteredItems.allSatisfy { selectedIDs.contains($0.id) }
+        !filteredTracks.isEmpty && filteredTracks.allSatisfy { selectedIDs.contains($0.id) }
     }
 
     private var selectedSummaryText: String {
@@ -581,46 +690,64 @@ struct ShareTrackPickerView: View {
                 }
 
                 Section {
-                    if availableItems.isEmpty {
+                    if availableTracks.isEmpty {
                         ContentUnavailableView {
                             Label("No Google Drive Tracks", systemImage: "icloud")
                         } description: {
                             Text("Add audio files from Google Drive in the Library tab first.")
                         }
-                    } else if filteredItems.isEmpty {
+                    } else if filteredTracks.isEmpty {
                         ContentUnavailableView.search(text: trimmedQuery)
                     } else {
-                        ForEach(filteredItems) { item in
-                            let isSelected = selectedIDs.contains(item.id)
+                        ForEach(filteredTracks) { entry in
+                            let isSelected = selectedIDs.contains(entry.id)
+                            let isOfflineDownloaded = entry.track.localRelativePath != nil
+                                || driveService.isDownloadedOffline(fileId: entry.id)
+                            let isCached = driveService.isCached(fileId: entry.id)
+
                             Button {
-                                toggleSelection(item.id)
+                                toggleSelection(entry.id)
                             } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .font(.title3)
-                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.45))
+                                        .font(.system(size: 20, weight: .medium))
+                                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                        .frame(width: 24, height: 24)
+
+                                    TrackSourceIndicatorView(
+                                        source: entry.track.source,
+                                        isOfflineDownloaded: isOfflineDownloaded,
+                                        isCached: isCached
+                                    )
+                                    .frame(width: 24, height: 24)
 
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.displayTitle)
-                                            .font(.subheadline.weight(.medium))
+                                        Text(entry.track.title)
+                                            .font(.body)
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
 
-                                        HStack(spacing: 4) {
-                                            if let ext = item.inferredExtension?.uppercased() {
-                                                Text(ext)
-                                            }
-                                            if let size = item.formattedSize {
-                                                Text("·")
-                                                Text(size)
-                                            }
+                                        if let subtitle = entry.track.listSubtitle(includeAlbum: false) {
+                                            Text(subtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
                                         }
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
                                     }
 
-                                    Spacer(minLength: 0)
+                                    Spacer(minLength: 8)
+
+                                    if entry.track.duration > 0 {
+                                        Text(entry.track.formattedDuration)
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    } else if let sizeText = entry.track.formattedFileSize {
+                                        Text(sizeText)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
+                                .padding(.vertical, 4)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -631,7 +758,7 @@ struct ShareTrackPickerView: View {
                     HStack {
                         Text("Google Drive Tracks")
                         Spacer()
-                        Text("\(selectedItems.count) of \(availableItems.count) selected")
+                        Text("\(selectedItems.count) of \(availableTracks.count) selected")
                             .textCase(nil)
                             .foregroundStyle(.secondary)
                     }
@@ -648,7 +775,7 @@ struct ShareTrackPickerView: View {
                     }
                     .disabled(shareService.isSaving)
                 }
-                if !filteredItems.isEmpty {
+                if !filteredTracks.isEmpty {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button(allVisibleSelected ? "Clear" : "Select All") {
                             toggleSelectAllVisible()
@@ -732,7 +859,7 @@ struct ShareTrackPickerView: View {
     }
 
     private func toggleSelectAllVisible() {
-        let visibleIDs = Set(filteredItems.map(\.id))
+        let visibleIDs = Set(filteredTracks.map(\.id))
         if allVisibleSelected {
             selectedIDs.subtract(visibleIDs)
         } else {
