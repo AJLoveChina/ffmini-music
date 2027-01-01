@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shared Music — FFmini Music</title>
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#f53f6b">
+  <meta id="apple-itunes-banner" name="apple-itunes-app" content="app-id=6850870336">
+  <link rel="icon" type="image/png" href="/assets/app-icon.png">
+  <link rel="apple-touch-icon" href="/assets/app-icon.png">
+  <link rel="stylesheet" href="/styles.css?v=2">
+  <link rel="stylesheet" href="/share.css?v=1">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container site-header__inner">
+      <a class="brand" href="/">
+        <picture>
+          <source srcset="/assets/app-icon-dark.png" media="(prefers-color-scheme: dark)">
+          <img class="brand__icon" src="/assets/app-icon.png" alt="FFmini Music icon" width="32" height="32">
+        </picture>
+        <span>FFmini Music</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="https://apps.apple.com/us/app/ffmini-music/id6850870336">App Store</a>
+        <a href="/privacy">Privacy</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="share-page">
+    <div class="container container--prose">
+      <section id="share-loading" class="share-status-card" aria-live="polite">
+        <p class="share-status-card__text">Loading shared music…</p>
+      </section>
+
+      <section id="share-missing" class="share-status-card" hidden>
+        <h1>This share link is no longer available</h1>
+        <p>The owner may have stopped sharing this music or the link may be invalid.</p>
+        <a class="btn btn--primary" href="https://apps.apple.com/us/app/ffmini-music/id6850870336">Get FFmini Music on the App Store</a>
+      </section>
+
+      <div id="share-content" hidden>
+        <section class="share-hero">
+          <div class="share-hero__badge">Shared Google Drive Music</div>
+          <h1 id="share-title" class="share-hero__title"></h1>
+          <p id="share-meta" class="share-hero__meta"></p>
+          <div class="share-hero__actions">
+            <a id="open-in-app-link" class="btn btn--primary" href="#">Open in FFmini Music</a>
+            <a class="btn btn--secondary" href="https://apps.apple.com/us/app/ffmini-music/id6850870336">Download on the App Store</a>
+          </div>
+          <p class="share-hero__hint">Open in FFmini Music on iPhone to save these tracks to your Google Drive and start listening.</p>
+        </section>
+
+        <section id="share-tracks-loading" class="share-tracks-card share-tracks-card--empty" aria-live="polite">
+          <p>Loading track list…</p>
+        </section>
+
+        <section id="share-tracks-card" class="share-tracks-card" aria-label="Shared tracks" hidden>
+          <div class="share-tracks-card__header">
+            <h2>Tracks</h2>
+            <span id="share-tracks-count"></span>
+          </div>
+          <ol id="share-track-list" class="share-track-list"></ol>
+        </section>
+
+        <section id="share-tracks-fallback" class="share-tracks-card share-tracks-card--empty" hidden>
+          <p>Open this link in <strong>FFmini Music</strong> on iPhone to view all tracks, add them to your Google Drive, and play them.</p>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="/share.js?v=1"></script>
+</body>
+</html>

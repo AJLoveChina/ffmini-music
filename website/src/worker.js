@@ -1,6 +1,3 @@
-const APP_STORE_URL = "https://apps.apple.com/us/app/ffmini-music/id6850870336";
-const APP_STORE_ID = "6850870336";
-const CUSTOM_URL_SCHEME = "ffminimusic";
 const SHARE_ORIGIN = "https://music.ffmini.com";
 const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
 const HASH_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
@@ -68,43 +65,6 @@ function jsonResponse(body, status = 200, extraHeaders = {}) {
       ...extraHeaders
     }
   });
-}
-
-function htmlResponse(html, status = 200) {
-  return new Response(html, {
-    status,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "private, no-store",
-      "Referrer-Policy": "no-referrer",
-      "X-Robots-Tag": "noindex, nofollow, noarchive",
-      "X-Content-Type-Options": "nosniff",
-      "X-Frame-Options": "DENY"
-    }
-  });
-}
-
-export function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function formatBytes(bytes) {
-  const num = Number(bytes);
-  if (!Number.isFinite(num) || num <= 0) return "";
-  const units = ["B", "KB", "MB", "GB"];
-  let value = num;
-  let unitIndex = 0;
-  while (value >= 1000 && unitIndex < units.length - 1) {
-    value /= 1000;
-    unitIndex += 1;
-  }
-  const decimals = unitIndex >= 2 ? 1 : 0;
-  return `${value.toFixed(decimals)} ${units[unitIndex]}`;
 }
 
 function parseMaxAgeSeconds(cacheControlHeader) {
@@ -320,272 +280,28 @@ function inferFormatLabel(track) {
   return "AUDIO";
 }
 
-function renderSharePage({ hashId, share, manifest }) {
-  const groupName = (typeof manifest?.name === "string" && manifest.name.trim())
+function formatPublicTrackPreview(manifest, fallbackName) {
+  const name = (typeof manifest?.name === "string" && manifest.name.trim())
     ? manifest.name.trim()
-    : share.name;
-  const tracks = Array.isArray(manifest?.tracks) ? manifest.tracks : [];
-  const displayTrackCount = tracks.length > 0 ? tracks.length : share.trackCount;
-  const totalBytes = tracks.reduce((sum, track) => {
-    const size = Number(track?.size);
-    return sum + (Number.isFinite(size) && size > 0 ? size : 0);
-  }, 0);
+    : fallbackName;
+  const rawTracks = Array.isArray(manifest?.tracks) ? manifest.tracks : [];
+  let totalBytes = 0;
 
-  const safeTitle = escapeHtml(groupName);
-  const encodedHash = encodeURIComponent(hashId);
-  const canonicalUrl = `${SHARE_ORIGIN}/s/${encodedHash}`;
-  const appDeepLink = `${CUSTOM_URL_SCHEME}://share/${encodedHash}`;
-  const trackWord = displayTrackCount === 1 ? "track" : "tracks";
-  const summaryParts = [`${displayTrackCount} ${trackWord}`];
-  if (totalBytes > 0) {
-    summaryParts.push(formatBytes(totalBytes));
-  }
-  const summaryText = escapeHtml(summaryParts.join(" · "));
+  const tracks = rawTracks.map((track, idx) => {
+    const title = (typeof track?.title === "string" && track.title.trim())
+      ? track.title.trim()
+      : (typeof track?.name === "string" && track.name.trim() ? track.name.trim() : `Track ${idx + 1}`);
+    const parsedSize = Number(track?.size);
+    const size = Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : 0;
+    totalBytes += size;
+    return {
+      title,
+      format: inferFormatLabel(track),
+      size
+    };
+  });
 
-  let trackListHtml = "";
-  if (tracks.length > 0) {
-    const rows = tracks
-      .map((track, idx) => {
-        const rawTitle = (typeof track?.title === "string" && track.title.trim())
-          ? track.title.trim()
-          : (typeof track?.name === "string" && track.name.trim() ? track.name.trim() : `Track ${idx + 1}`);
-        const formatLabel = escapeHtml(inferFormatLabel(track));
-        const sizeLabel = formatBytes(track?.size);
-        const metaParts = [formatLabel];
-        if (sizeLabel) metaParts.push(escapeHtml(sizeLabel));
-
-        return `
-          <li class="share-track">
-            <span class="share-track__index">${idx + 1}</span>
-            <div class="share-track__info">
-              <div class="share-track__title">${escapeHtml(rawTitle)}</div>
-              <div class="share-track__meta">${metaParts.join(" · ")}</div>
-            </div>
-          </li>`;
-      })
-      .join("");
-
-    trackListHtml = `
-      <section class="share-tracks-card" aria-label="Shared tracks">
-        <div class="share-tracks-card__header">
-          <h2>Tracks</h2>
-          <span>${displayTrackCount} ${trackWord}</span>
-        </div>
-        <ol class="share-track-list">${rows}</ol>
-      </section>`;
-  } else {
-    trackListHtml = `
-      <section class="share-tracks-card share-tracks-card--empty">
-        <p>Open this link in <strong>FFmini Music</strong> on iPhone to view all tracks, add them to your Google Drive, and play them.</p>
-      </section>`;
-  }
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${safeTitle} — FFmini Music</title>
-  <meta name="robots" content="noindex, nofollow, noarchive">
-  <meta name="theme-color" content="#f53f6b">
-  <meta name="apple-itunes-app" content="app-id=${APP_STORE_ID}, app-argument=${escapeHtml(canonicalUrl)}">
-  <link rel="icon" type="image/png" href="/assets/app-icon.png">
-  <link rel="apple-touch-icon" href="/assets/app-icon.png">
-  <link rel="stylesheet" href="/styles.css?v=2">
-  <style>
-    .share-page { padding: 40px 0 72px; }
-    .share-hero {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      box-shadow: var(--shadow-md);
-      padding: 32px 28px;
-      text-align: center;
-      margin-bottom: 24px;
-    }
-    .share-hero__badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 13px;
-      font-weight: 600;
-      color: var(--accent);
-      background: var(--accent-soft);
-      padding: 6px 14px;
-      border-radius: var(--radius-pill);
-      margin-bottom: 16px;
-    }
-    .share-hero__title {
-      margin: 0 0 8px;
-      font-size: clamp(26px, 4vw, 34px);
-      line-height: 1.2;
-      letter-spacing: -0.02em;
-      word-break: break-word;
-    }
-    .share-hero__meta {
-      margin: 0 0 24px;
-      color: var(--text-secondary);
-      font-size: 15px;
-    }
-    .share-hero__actions {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: center;
-      gap: 12px;
-    }
-    .share-hero__hint {
-      margin: 16px 0 0;
-      font-size: 13px;
-      color: var(--text-tertiary);
-    }
-    .share-tracks-card {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      box-shadow: var(--shadow-sm);
-      overflow: hidden;
-    }
-    .share-tracks-card--empty {
-      padding: 24px;
-      text-align: center;
-      color: var(--text-secondary);
-    }
-    .share-tracks-card__header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 18px 22px;
-      border-bottom: 1px solid var(--border);
-    }
-    .share-tracks-card__header h2 {
-      margin: 0;
-      font-size: 17px;
-      font-weight: 600;
-    }
-    .share-tracks-card__header span {
-      font-size: 13px;
-      color: var(--text-secondary);
-    }
-    .share-track-list {
-      list-style: none;
-      margin: 0;
-      padding: 0;
-    }
-    .share-track {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      padding: 14px 22px;
-      border-bottom: 1px solid var(--border);
-    }
-    .share-track:last-child { border-bottom: none; }
-    .share-track__index {
-      width: 28px;
-      flex-shrink: 0;
-      text-align: right;
-      font-size: 13px;
-      font-variant-numeric: tabular-nums;
-      color: var(--text-tertiary);
-    }
-    .share-track__info { min-width: 0; flex: 1; }
-    .share-track__title {
-      font-size: 15px;
-      font-weight: 500;
-      color: var(--text);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .share-track__meta {
-      font-size: 12px;
-      color: var(--text-secondary);
-      margin-top: 2px;
-    }
-  </style>
-</head>
-<body>
-  <header class="site-header">
-    <div class="container site-header__inner">
-      <a class="brand" href="/">
-        <picture>
-          <source srcset="/assets/app-icon-dark.png" media="(prefers-color-scheme: dark)">
-          <img class="brand__icon" src="/assets/app-icon.png" alt="FFmini Music icon" width="32" height="32">
-        </picture>
-        <span>FFmini Music</span>
-      </a>
-      <nav class="nav" aria-label="Primary">
-        <a href="${APP_STORE_URL}">App Store</a>
-        <a href="/privacy">Privacy</a>
-      </nav>
-    </div>
-  </header>
-
-  <main class="share-page">
-    <div class="container container--prose">
-      <section class="share-hero">
-        <div class="share-hero__badge">Shared Google Drive Music</div>
-        <h1 class="share-hero__title">${safeTitle}</h1>
-        <p class="share-hero__meta">${summaryText}</p>
-        <div class="share-hero__actions">
-          <a class="btn btn--primary" href="${escapeHtml(appDeepLink)}">Open in FFmini Music</a>
-          <a class="btn btn--secondary" href="${APP_STORE_URL}">Download on the App Store</a>
-        </div>
-        <p class="share-hero__hint">Open in FFmini Music on iPhone to save these tracks to your Google Drive and start listening.</p>
-      </section>
-      ${trackListHtml}
-    </div>
-  </main>
-</body>
-</html>`;
-}
-
-function renderNotFoundSharePage() {
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Share Link Unavailable — FFmini Music</title>
-  <meta name="robots" content="noindex, nofollow, noarchive">
-  <meta name="theme-color" content="#f53f6b">
-  <link rel="icon" type="image/png" href="/assets/app-icon.png">
-  <link rel="stylesheet" href="/styles.css?v=2">
-  <style>
-    .share-missing { padding: 72px 0; text-align: center; }
-    .share-missing__card {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      box-shadow: var(--shadow-md);
-      padding: 40px 28px;
-    }
-    .share-missing__card h1 { margin: 0 0 10px; font-size: 26px; }
-    .share-missing__card p { margin: 0 0 24px; color: var(--text-secondary); }
-  </style>
-</head>
-<body>
-  <header class="site-header">
-    <div class="container site-header__inner">
-      <a class="brand" href="/">
-        <picture>
-          <source srcset="/assets/app-icon-dark.png" media="(prefers-color-scheme: dark)">
-          <img class="brand__icon" src="/assets/app-icon.png" alt="FFmini Music icon" width="32" height="32">
-        </picture>
-        <span>FFmini Music</span>
-      </a>
-    </div>
-  </header>
-  <main class="share-missing">
-    <div class="container container--prose">
-      <div class="share-missing__card">
-        <h1>This share link is no longer available</h1>
-        <p>The owner may have stopped sharing this music or the link may be invalid.</p>
-        <a class="btn btn--primary" href="${APP_STORE_URL}">Get FFmini Music on the App Store</a>
-      </div>
-    </div>
-  </main>
-</body>
-</html>`;
+  return { name, tracks, totalBytes };
 }
 
 export async function handleRequest(request, env, fetchImpl = fetch) {
@@ -692,7 +408,40 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     }
   }
 
-  // 3. Public Share Lookup API (for FFmini Music iOS app)
+  // 3. Public Share Track Preview API (fetches Drive manifest server-side without exposing track file IDs)
+  const apiShareTracksMatch = /^\/api\/shares\/([^/]+)\/tracks\/?$/.exec(path);
+  if (apiShareTracksMatch) {
+    if (method !== "GET") {
+      return jsonResponse({ error: "Method not allowed." }, 405, { Allow: "GET" });
+    }
+    const hashId = decodeURIComponent(apiShareTracksMatch[1]);
+    if (!HASH_ID_PATTERN.test(hashId)) {
+      return jsonResponse({ error: "Share not found." }, 404);
+    }
+
+    try {
+      const db = requireDatabase(env);
+      const row = await db
+        .prepare("SELECT name, manifest_file_id FROM shares WHERE hash_id = ?")
+        .bind(hashId)
+        .first();
+      if (!row) {
+        return jsonResponse({ error: "Share not found." }, 404);
+      }
+
+      const manifest = await fetchPublicDriveManifest(row.manifest_file_id, fetchImpl);
+      if (!manifest) {
+        return jsonResponse({ error: "Unable to load shared track list." }, 502);
+      }
+
+      return jsonResponse(formatPublicTrackPreview(manifest, row.name));
+    } catch (err) {
+      const status = typeof err?.status === "number" ? err.status : 500;
+      return jsonResponse({ error: err?.message || "Unable to load shared track list." }, status);
+    }
+  }
+
+  // 4. Public Share Metadata Lookup API (D1 only — used by iOS app and web share page)
   const apiShareMatch = /^\/api\/shares\/([^/]+)\/?$/.exec(path);
   if (apiShareMatch) {
     if (method !== "GET") {
@@ -716,35 +465,6 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     } catch (err) {
       const status = typeof err?.status === "number" ? err.status : 500;
       return jsonResponse({ error: err?.message || "Unable to load share." }, status);
-    }
-  }
-
-  // 4. Public Share Landing Web Page (shows full tracklist + Open in App + App Store link)
-  const webShareMatch = /^\/s\/([^/]+)\/?$/.exec(path);
-  if (webShareMatch && (method === "GET" || method === "HEAD")) {
-    const hashId = decodeURIComponent(webShareMatch[1]);
-    if (!HASH_ID_PATTERN.test(hashId)) {
-      return htmlResponse(renderNotFoundSharePage(), 404);
-    }
-
-    try {
-      const db = requireDatabase(env);
-      const row = await db
-        .prepare("SELECT hash_id, name, manifest_file_id, track_count, created_at, updated_at FROM shares WHERE hash_id = ?")
-        .bind(hashId)
-        .first();
-      if (!row) {
-        return htmlResponse(renderNotFoundSharePage(), 404);
-      }
-
-      const share = formatPublicShare(row);
-      const manifest = method === "HEAD"
-        ? null
-        : await fetchPublicDriveManifest(share.manifestFileId, fetchImpl);
-      const html = renderSharePage({ hashId, share, manifest });
-      return htmlResponse(method === "HEAD" ? "" : html, 200);
-    } catch {
-      return htmlResponse(renderNotFoundSharePage(), 503);
     }
   }
 

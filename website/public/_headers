@@ -10,7 +10,22 @@
 /styles.css
   Cache-Control: public, max-age=86400
 
+/share.css
+  Cache-Control: public, max-age=86400
+
+/share.js
+  Cache-Control: public, max-age=86400
+
+/s/*
+  Cache-Control: private, no-store
+  Referrer-Policy: no-referrer
+  X-Robots-Tag: noindex, nofollow, noarchive
+
+/share
+  Cache-Control: private, no-store
+  Referrer-Policy: no-referrer
+  X-Robots-Tag: noindex, nofollow, noarchive
+
 /.well-known/apple-app-site-association
   Content-Type: application/json; charset=utf-8
   Cache-Control: public, max-age=3600
-

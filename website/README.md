@@ -3,8 +3,9 @@
 Serves the static site (`public/`) plus the lightweight Cloudflare Worker (`src/worker.js`) powering single-group Google Drive music sharing:
 
 - `GET /.well-known/apple-app-site-association` — Universal Links config for `/s/*`
-- `GET /s/:hashId` — Unlisted web preview showing the shared track list, **Open in FFmini Music** (`ffminimusic://share/:hashId`), and App Store download link
-- `GET /api/shares/:hashId` — Public lookup returning `{ hashId, name, manifestFileId, trackCount }`
+- `GET /s/:hashId` — Static SPA share page (`public/share.html` + `public/share.js` via `public/_redirects`) showing the shared track list, **Open in FFmini Music** (`ffminimusic://share/:hashId`), and App Store download link
+- `GET /api/shares/:hashId` — Public share metadata lookup from D1 returning `{ share: { hashId, shareUrl, name, manifestFileId, trackCount, createdAt, updatedAt } }`
+- `GET /api/shares/:hashId/tracks` — Public track preview fetched server-side from the share's Google Drive manifest returning `{ name, tracks: [{ title, format, size }], totalBytes }` without exposing track Drive file IDs
 - `GET | PUT | DELETE /api/share` — Authenticated with User A's Google ID token (`Authorization: Bearer <idToken>`), enforcing **at most 1 sharing group per Google user** via Cloudflare D1 (`owner_sub PRIMARY KEY`)
 
 ## One-Time Cloudflare Setup

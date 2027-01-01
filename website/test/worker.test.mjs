@@ -86,6 +86,7 @@ describe("FFmini Music Sharing Worker", () => {
   let publicJwk;
   let db;
   let env;
+  let assetsFetchCalls;
 
   async function signTestIdToken(overrides = {}) {
     const header = { alg: "RS256", kid: "test-key-1", typ: "JWT" };
@@ -107,7 +108,7 @@ describe("FFmini Music Sharing Worker", () => {
     return `${signingInput}.${base64Url(signature)}`;
   }
 
-  function makeMockFetch(manifestByFileId = {}) {
+  function makeMockFetch(manifestByFileId = {}, onDriveFetch = null) {
     return async (url) => {
       if (url === "https://www.googleapis.com/oauth2/v3/certs") {
         return new Response(JSON.stringify({ keys: [publicJwk] }), {
@@ -116,6 +117,7 @@ describe("FFmini Music Sharing Worker", () => {
         });
       }
       if (String(url).startsWith("https://drive.usercontent.google.com/download")) {
+        if (onDriveFetch) onDriveFetch(url);
         const parsed = new URL(url);
         const id = parsed.searchParams.get("id");
         if (id && Object.prototype.hasOwnProperty.call(manifestByFileId, id)) {
@@ -155,11 +157,13 @@ describe("FFmini Music Sharing Worker", () => {
   beforeEach(() => {
     clearJWKSCacheForTesting();
     db = new InMemoryD1();
+    assetsFetchCalls = [];
     env = {
       SHARES_DB: db,
       GOOGLE_CLIENT_ID: TEST_CLIENT_ID,
       ASSETS: {
-        async fetch() {
+        async fetch(request) {
+          assetsFetchCalls.push(new URL(request.url).pathname);
           return new Response("static asset", { status: 200 });
         }
       }
@@ -195,9 +199,12 @@ describe("FFmini Music Sharing Worker", () => {
     assert.equal(wrongAudRes.status, 401);
   });
 
-  it("enforces at most 1 sharing group per user and preserves hashId on updates", async () => {
+  it("enforces at most 1 sharing group per user, preserves hashId on updates, and keeps /api/shares/:hashId D1-only", async () => {
     const token = await signTestIdToken({ sub: "user-alpha" });
-    const mockFetch = makeMockFetch();
+    let driveFetchCount = 0;
+    const mockFetch = makeMockFetch({}, () => {
+      driveFetchCount += 1;
+    });
 
     // Initially empty
     const emptyRes = await handleRequest(
@@ -258,13 +265,14 @@ describe("FFmini Music Sharing Worker", () => {
     assert.equal(updated.trackCount, 5);
     assert.equal(db.rowsByOwner.size, 1);
 
-    // Public lookup API works
+    // Public metadata lookup API works without touching Google Drive
     const publicApiRes = await handleRequest(
       new Request(`https://music.ffmini.com/api/shares/${created.hashId}`),
       env,
       mockFetch
     );
     assert.equal(publicApiRes.status, 200);
+    assert.equal(driveFetchCount, 0);
     const publicShare = (await publicApiRes.json()).share;
     assert.equal(publicShare.manifestFileId, "1AbCdEfGhIjKlMnOpQrStUvWxYz");
     assert.equal(publicShare.owner_sub, undefined);
@@ -289,7 +297,7 @@ describe("FFmini Music Sharing Worker", () => {
     assert.equal(afterDeleteRes.status, 404);
   });
 
-  it("renders /s/:hashId with escaped tracklist, App Store link, deep link, and no Drive file IDs", async () => {
+  it("serves sanitized track previews from GET /api/shares/:hashId/tracks without exposing Drive file IDs", async () => {
     const token = await signTestIdToken({ sub: "user-beta" });
     const manifestFileId = "9ZxCvBnMaSdFgHjKlQwErTyUiOp";
     const mockFetch = makeMockFetch({
@@ -335,24 +343,60 @@ describe("FFmini Music Sharing Worker", () => {
     );
     const { share } = await createRes.json();
 
-    const pageRes = await handleRequest(
-      new Request(`https://music.ffmini.com/s/${share.hashId}`),
+    const tracksRes = await handleRequest(
+      new Request(`https://music.ffmini.com/api/shares/${share.hashId}/tracks`),
       env,
       mockFetch
     );
-    assert.equal(pageRes.status, 200);
-    assert.match(pageRes.headers.get("x-robots-tag"), /noindex/);
-    assert.equal(pageRes.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(tracksRes.status, 200);
+    assert.match(tracksRes.headers.get("content-type"), /application\/json/);
+    assert.match(tracksRes.headers.get("x-robots-tag"), /noindex/);
 
-    const html = await pageRes.text();
-    assert.match(html, /My &lt;Script&gt; Mix/);
-    assert.match(html, /Dawn &lt;Live&gt;/);
-    assert.match(html, /Night Drive/);
-    assert.match(html, /FLAC · 24\.5 MB/);
-    assert.match(html, /https:\/\/apps\.apple\.com\/us\/app\/ffmini-music\/id6850870336/);
-    assert.match(html, new RegExp(`ffminimusic://share/${share.hashId}`));
-    assert.match(html, /app-id=6850870336/);
-    assert.ok(!html.includes("SECRET_DRIVE_TRACK_ID_1"), "Raw Drive track file IDs must not appear in HTML");
-    assert.ok(!html.includes(manifestFileId), "Raw Drive manifest file ID must not appear in HTML");
+    const rawText = await tracksRes.text();
+    assert.ok(!rawText.includes("SECRET_DRIVE_TRACK_ID_1"), "Raw Drive track file IDs must not appear in response");
+    assert.ok(!rawText.includes(manifestFileId), "Raw Drive manifest file ID must not appear in response");
+
+    const payload = JSON.parse(rawText);
+    assert.equal(payload.name, "My <Script> Mix");
+    assert.equal(payload.totalBytes, 29600000);
+    assert.deepEqual(payload.tracks, [
+      { title: "Dawn <Live>", format: "FLAC", size: 24500000 },
+      { title: "Night Drive", format: "MP3", size: 5100000 }
+    ]);
+
+    // Method not allowed on /tracks
+    const postRes = await handleRequest(
+      new Request(`https://music.ffmini.com/api/shares/${share.hashId}/tracks`, { method: "POST" }),
+      env,
+      mockFetch
+    );
+    assert.equal(postRes.status, 405);
+
+    // Unknown share returns 404
+    const missingRes = await handleRequest(
+      new Request("https://music.ffmini.com/api/shares/nonexistent12345/tracks"),
+      env,
+      mockFetch
+    );
+    assert.equal(missingRes.status, 404);
+
+    // Drive failure returns 502
+    const brokenDriveRes = await handleRequest(
+      new Request(`https://music.ffmini.com/api/shares/${share.hashId}/tracks`),
+      env,
+      makeMockFetch({})
+    );
+    assert.equal(brokenDriveRes.status, 502);
+  });
+
+  it("delegates /s/:hashId requests to static ASSETS instead of rendering HTML in the Worker", async () => {
+    const res = await handleRequest(
+      new Request("https://music.ffmini.com/s/abcdefgh12345678"),
+      env,
+      makeMockFetch()
+    );
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "static asset");
+    assert.deepEqual(assetsFetchCalls, ["/s/abcdefgh12345678"]);
   });
 });

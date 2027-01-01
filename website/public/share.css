@@ -1,0 +1,160 @@
+.share-page {
+  padding: 40px 0 72px;
+}
+
+.share-status-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  padding: 40px 28px;
+  text-align: center;
+}
+
+.share-status-card h1 {
+  margin: 0 0 10px;
+  font-size: 26px;
+}
+
+.share-status-card p {
+  margin: 0 0 24px;
+  color: var(--text-secondary);
+}
+
+.share-status-card__text {
+  margin: 0 !important;
+}
+
+.share-hero {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  padding: 32px 28px;
+  text-align: center;
+  margin-bottom: 24px;
+}
+
+.share-hero__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  margin-bottom: 16px;
+}
+
+.share-hero__title {
+  margin: 0 0 8px;
+  font-size: clamp(26px, 4vw, 34px);
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  word-break: break-word;
+}
+
+.share-hero__meta {
+  margin: 0 0 24px;
+  color: var(--text-secondary);
+  font-size: 15px;
+}
+
+.share-hero__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+}
+
+.share-hero__hint {
+  margin: 16px 0 0;
+  font-size: 13px;
+  color: var(--text-tertiary);
+}
+
+.share-tracks-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.share-tracks-card--empty {
+  padding: 24px;
+  text-align: center;
+  color: var(--text-secondary);
+}
+
+.share-tracks-card--empty p {
+  margin: 0;
+}
+
+.share-tracks-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 22px;
+  border-bottom: 1px solid var(--border);
+}
+
+.share-tracks-card__header h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.share-tracks-card__header span {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.share-track-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.share-track {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 22px;
+  border-bottom: 1px solid var(--border);
+}
+
+.share-track:last-child {
+  border-bottom: none;
+}
+
+.share-track__index {
+  width: 28px;
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
+
+.share-track__info {
+  min-width: 0;
+  flex: 1;
+}
+
+.share-track__title {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.share-track__meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
