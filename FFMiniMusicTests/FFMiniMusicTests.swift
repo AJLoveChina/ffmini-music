@@ -3265,6 +3265,130 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(library.tracks.first?.id, localTrack.id)
     }
 
+    @MainActor
+    func testDirectUploadStagedFilesAddsDriveTrackToLibraryWithoutCreatingLocalTrack() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-direct-upload-test-\(UUID().uuidString)", isDirectory: true)
+        let externalSourceDir = tempRoot.appendingPathComponent("ExternalFiles", isDirectory: true)
+        let stagingDir = tempRoot.appendingPathComponent("Staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalSourceDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let pickedFile = externalSourceDir.appendingPathComponent("Midnight Drive.mp3")
+        let audioPayload = Data([0x49, 0x44, 0x33, 0x03, 0x00, 0x09, 0x08, 0x07])
+        try audioPayload.write(to: pickedFile)
+
+        // Library starts completely empty (no local music imported).
+        let library = LocalMusicLibraryService(baseDirectory: tempRoot)
+        XCTAssertTrue(library.tracks.isEmpty)
+        XCTAssertTrue(library.localUploadableTracks.isEmpty)
+
+        let stagedResult = await GoogleDriveService.stageFilesForDirectUpload(
+            from: [pickedFile],
+            stagingRootDirectory: stagingDir
+        )
+        XCTAssertEqual(stagedResult.failedCount, 0)
+        XCTAssertEqual(stagedResult.staged.count, 1)
+        let stagedFile = try XCTUnwrap(stagedResult.staged.first)
+        XCTAssertEqual(stagedFile.title, "Midnight Drive")
+        XCTAssertEqual(stagedFile.fileExtension, "mp3")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stagedFile.stagedURL.path))
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        var uploadedFilename: String?
+        var uploadedParentID: String?
+
+        MockDriveURLProtocol.handler = { request in
+            let url = request.url!
+            let path = url.path
+            let method = request.httpMethod ?? "GET"
+            let query = url.query ?? ""
+
+            if method == "GET", path == "/drive/v3/files" {
+                if query.contains("Local%20Uploads") || query.contains("Local+Uploads") || query.contains("Local Uploads") {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"files":[{"id":"local-uploads-folder-direct","name":"Local Uploads"}]}"#.utf8)
+                    )
+                }
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"files":[{"id":"ffmini-root-folder-direct","name":"FFmini Music"}]}"#.utf8)
+                )
+            }
+
+            if method == "POST", path == "/upload/drive/v3/files" {
+                let body = Self.readRequestBody(request)
+                if let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    uploadedFilename = json["name"] as? String
+                    uploadedParentID = (json["parents"] as? [String])?.first
+                }
+                return (
+                    HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: nil,
+                        headerFields: ["Location": "https://www.googleapis.com/upload/drive/v3/files?upload_id=direct-1"]
+                    )!,
+                    Data()
+                )
+            }
+
+            if method == "PUT", path == "/upload/drive/v3/files" {
+                let uploadedJSON = """
+                {"id":"direct-drive-1","name":"Midnight Drive.mp3","mimeType":"audio/mpeg","size":"\(audioPayload.count)","modifiedTime":"2027-01-01T12:00:00Z","fileExtension":"mp3"}
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(uploadedJSON.utf8)
+                )
+            }
+
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let drive = GoogleDriveService(
+            cacheDirectory: tempRoot.appendingPathComponent("Cache", isDirectory: true),
+            documentsDirectory: tempRoot,
+            libraryService: library,
+            session: mockSession,
+            accessTokenProvider: { "mock-access-token" }
+        )
+
+        let result = try await drive.uploadStagedFilesDirectly(stagedResult.staged, onProgress: { _ in })
+        XCTAssertFalse(result.wasCancelled)
+        XCTAssertTrue(result.failed.isEmpty)
+        XCTAssertEqual(result.uploadedTracks.count, 1)
+        XCTAssertEqual(uploadedFilename, "Midnight Drive.mp3")
+        XCTAssertEqual(uploadedParentID, "local-uploads-folder-direct")
+
+        // Staged temp file should be cleaned up; LocalMusic remains untouched with no localFile tracks.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stagedFile.stagedURL.path))
+        XCTAssertTrue(library.localUploadableTracks.isEmpty)
+
+        // The uploaded track is immediately listed in Library as an offline Google Drive track.
+        let combined = LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: drive.driveAlbums,
+            deletedTrackIDs: library.deletedTrackIDs,
+            offlinePathProvider: { drive.offlineRelativePath(forFileID: $0) }
+        )
+        XCTAssertEqual(combined.count, 1)
+        let listed = try XCTUnwrap(combined.first)
+        XCTAssertEqual(listed.id, "gdrive-direct-drive-1")
+        XCTAssertEqual(listed.source, .googleDrive)
+        XCTAssertEqual(listed.driveFileId, "direct-drive-1")
+        XCTAssertEqual(listed.title, "Midnight Drive")
+        XCTAssertEqual(listed.localRelativePath, "DriveOffline/direct-drive-1.mp3")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempRoot.appendingPathComponent("DriveOffline/direct-drive-1.mp3").path))
+        XCTAssertEqual(drive.driveAlbums.first?.id, "local-uploads-folder-direct")
+        XCTAssertEqual(drive.driveAlbums.first?.items.map(\.id), ["direct-drive-1"])
+    }
+
     // MARK: - Mock Drive Batch Helper
 
     private static func readRequestBody(_ request: URLRequest) -> Data {

@@ -580,6 +580,34 @@ final class GoogleDriveService: DriveAudioResolving {
         let wasCancelled: Bool
     }
 
+    struct StagedDirectUploadFile: Identifiable, Sendable {
+        let id: String
+        let stagedURL: URL
+        let originalFileName: String
+        let title: String
+        let artist: String
+        let album: String
+        let duration: TimeInterval
+        let mimeType: String
+        let fileExtension: String
+        let fileSize: Int64?
+        let artworkData: Data?
+    }
+
+    struct FailedDirectUpload: Identifiable, Sendable {
+        var id: String { file.id }
+        let file: StagedDirectUploadFile
+        let reason: String
+    }
+
+    struct DirectUploadBatchResult: Sendable {
+        let folderID: String
+        let folderDisplayPath: String
+        let uploadedTracks: [Track]
+        let failed: [FailedDirectUpload]
+        let wasCancelled: Bool
+    }
+
     nonisolated static func deviceAvailableStorageBytes() -> Int64? {
         let homeURL = URL(fileURLWithPath: NSHomeDirectory())
         let values = try? homeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
@@ -2600,9 +2628,26 @@ final class GoogleDriveService: DriveAudioResolving {
             resolvedExt = "mp3"
         }
 
-        let cleanTitle = CJKTextDecoder.repairMojibakeIfNeeded(track.title)
+        return uploadFileName(
+            title: track.title,
+            artist: track.cleanedArtist,
+            fileExtension: resolvedExt
+        )
+    }
+
+    nonisolated static func uploadFileName(
+        title: String,
+        artist: String,
+        fileExtension: String
+    ) -> String {
+        let cleanedExt = fileExtension
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
+            .lowercased()
+        let resolvedExt = cleanedExt.isEmpty ? "mp3" : cleanedExt
+
+        let cleanTitle = CJKTextDecoder.repairMojibakeIfNeeded(title)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanArtist = CJKTextDecoder.repairMojibakeIfNeeded(track.cleanedArtist)
+        let cleanArtist = CJKTextDecoder.repairMojibakeIfNeeded(artist)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         let combinedBase: String
@@ -2646,7 +2691,12 @@ final class GoogleDriveService: DriveAudioResolving {
             return existing
         }
         let ext = (track.fileExtension ?? track.localRelativePath.map { ($0 as NSString).pathExtension } ?? "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        return uploadMimeType(forExtension: ext)
+    }
+
+    nonisolated static func uploadMimeType(forExtension rawExtension: String) -> String {
+        let ext = rawExtension
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
             .lowercased()
         switch ext {
         case "mp3": return "audio/mpeg"
@@ -2658,6 +2708,314 @@ final class GoogleDriveService: DriveAudioResolving {
         case "caf": return "audio/x-caf"
         default: return "audio/mpeg"
         }
+    }
+
+    /// Copies user-picked Files app audio URLs (security-scoped resources) into a temporary staging
+    /// directory and extracts metadata so they can be uploaded directly to Google Drive without
+    /// first importing them into `LocalMusic/`.
+    static func stageFilesForDirectUpload(
+        from urls: [URL],
+        stagingRootDirectory: URL? = nil
+    ) async -> (staged: [StagedDirectUploadFile], failedCount: Int) {
+        let fm = FileManager.default
+        let rootDir = stagingRootDirectory
+            ?? fm.temporaryDirectory.appendingPathComponent("ffmini-direct-uploads", isDirectory: true)
+        let batchDir = rootDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
+
+        var staged: [StagedDirectUploadFile] = []
+        var failedCount = 0
+
+        for url in urls {
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            let fileID = UUID().uuidString
+            let rawExt = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let ext = rawExt.isEmpty ? "mp3" : rawExt
+            let stagedURL = batchDir.appendingPathComponent("\(fileID).\(ext)")
+
+            do {
+                if fm.fileExists(atPath: stagedURL.path) {
+                    try fm.removeItem(at: stagedURL)
+                }
+                try fm.copyItem(at: url, to: stagedURL)
+
+                let attributes = try? fm.attributesOfItem(atPath: stagedURL.path)
+                let fileSize = (attributes?[.size] as? NSNumber)?.int64Value
+                let metadata = await AudioMetadataExtractor.extract(from: stagedURL)
+
+                let originalFileName = CJKTextDecoder.repairMojibakeIfNeeded(url.lastPathComponent)
+                let fallbackTitle = CJKTextDecoder.repairMojibakeIfNeeded(
+                    url.deletingPathExtension().lastPathComponent
+                )
+                let resolvedTitle = metadata.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    ? (metadata.title ?? fallbackTitle)
+                    : (fallbackTitle.isEmpty ? "Untitled Track" : fallbackTitle)
+
+                staged.append(
+                    StagedDirectUploadFile(
+                        id: fileID,
+                        stagedURL: stagedURL,
+                        originalFileName: originalFileName,
+                        title: resolvedTitle,
+                        artist: metadata.artist ?? "",
+                        album: metadata.album ?? "",
+                        duration: metadata.duration,
+                        mimeType: uploadMimeType(forExtension: ext),
+                        fileExtension: ext,
+                        fileSize: fileSize,
+                        artworkData: metadata.artworkData
+                    )
+                )
+            } catch {
+                try? fm.removeItem(at: stagedURL)
+                failedCount += 1
+            }
+        }
+
+        if staged.isEmpty {
+            try? fm.removeItem(at: batchDir)
+        }
+        return (staged, failedCount)
+    }
+
+    static func cleanupStagedDirectUploadFiles(_ files: [StagedDirectUploadFile]) {
+        let fm = FileManager.default
+        var parentDirs = Set<URL>()
+        for file in files {
+            parentDirs.insert(file.stagedURL.deletingLastPathComponent())
+            try? fm.removeItem(at: file.stagedURL)
+        }
+        for dir in parentDirs {
+            if let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
+                try? fm.removeItem(at: dir)
+            }
+        }
+    }
+
+    /// Uploads user-picked iPhone audio files directly into `FFmini Music/Local Uploads` on Google Drive
+    /// without adding them to `LocalMusic/`, then lists them in the Library as offline Google Drive tracks.
+    func uploadStagedFilesDirectly(
+        _ files: [StagedDirectUploadFile],
+        onProgress: @escaping @MainActor @Sendable (LocalUploadProgress) -> Void
+    ) async throws -> DirectUploadBatchResult {
+        guard !files.isEmpty else {
+            return DirectUploadBatchResult(
+                folderID: "",
+                folderDisplayPath: Self.localUploadsDisplayPath,
+                uploadedTracks: [],
+                failed: [],
+                wasCancelled: false
+            )
+        }
+
+        let backgroundTask = UploadBackgroundTaskGuard(name: "FFminiDirectMusicUpload")
+        defer { backgroundTask.end() }
+
+        let rootFolderID = try await findOrCreateAppFolder(named: Self.localUploadsRootFolderName)
+        let uploadsFolderID = try await findOrCreateAppFolder(
+            named: Self.localUploadsSubfolderName,
+            parentFolderId: rootFolderID
+        )
+
+        var uploadedTracks: [Track] = []
+        var failed: [FailedDirectUpload] = []
+        var protectedUploadedFileIDs = Set<String>()
+        var wasCancelled = false
+        let batchBaseDate = Date()
+
+        for (index, stagedFile) in files.enumerated() {
+            if Task.isCancelled {
+                wasCancelled = true
+                break
+            }
+
+            let trackNumber = index + 1
+            onProgress(
+                LocalUploadProgress(
+                    currentIndex: trackNumber,
+                    totalCount: files.count,
+                    trackID: stagedFile.id,
+                    trackTitle: stagedFile.title,
+                    trackFraction: 0
+                )
+            )
+
+            guard fileManager.fileExists(atPath: stagedFile.stagedURL.path) else {
+                failed.append(
+                    FailedDirectUpload(
+                        file: stagedFile,
+                        reason: "Selected audio file is no longer available. Please select it again."
+                    )
+                )
+                continue
+            }
+
+            let fileName = Self.uploadFileName(
+                title: stagedFile.title,
+                artist: stagedFile.artist,
+                fileExtension: stagedFile.fileExtension
+            )
+
+            do {
+                let uploadedItem = try await uploadAudioFile(
+                    localFileURL: stagedFile.stagedURL,
+                    fileName: fileName,
+                    mimeType: stagedFile.mimeType,
+                    folderId: uploadsFolderID
+                ) { fraction in
+                    Task { @MainActor in
+                        onProgress(
+                            LocalUploadProgress(
+                                currentIndex: trackNumber,
+                                totalCount: files.count,
+                                trackID: stagedFile.id,
+                                trackTitle: stagedFile.title,
+                                trackFraction: fraction * 0.95
+                            )
+                        )
+                    }
+                }
+
+                protectedUploadedFileIDs.insert(uploadedItem.id)
+                let trackDateAdded = batchBaseDate.addingTimeInterval(Double(files.count - index) * 0.001)
+                let track = registerDirectUploadedTrack(
+                    stagedFile: stagedFile,
+                    uploadedItem: uploadedItem,
+                    uploadsFolderID: uploadsFolderID,
+                    protectedFileIDs: protectedUploadedFileIDs,
+                    dateAdded: trackDateAdded
+                )
+                uploadedTracks.append(track)
+
+                // Clean up staged temp file now that upload & offline registration succeeded.
+                Self.cleanupStagedDirectUploadFiles([stagedFile])
+
+                onProgress(
+                    LocalUploadProgress(
+                        currentIndex: trackNumber,
+                        totalCount: files.count,
+                        trackID: stagedFile.id,
+                        trackTitle: stagedFile.title,
+                        trackFraction: 1.0
+                    )
+                )
+            } catch is CancellationError {
+                wasCancelled = true
+                break
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                wasCancelled = true
+                break
+            } catch {
+                failed.append(
+                    FailedDirectUpload(
+                        file: stagedFile,
+                        reason: error.localizedDescription
+                    )
+                )
+            }
+        }
+
+        return DirectUploadBatchResult(
+            folderID: uploadsFolderID,
+            folderDisplayPath: Self.localUploadsDisplayPath,
+            uploadedTracks: uploadedTracks,
+            failed: failed,
+            wasCancelled: wasCancelled
+        )
+    }
+
+    private func registerDirectUploadedTrack(
+        stagedFile: StagedDirectUploadFile,
+        uploadedItem: DriveItem,
+        uploadsFolderID: String,
+        protectedFileIDs: Set<String>,
+        dateAdded: Date
+    ) -> Track {
+        ensureDirectoriesExist()
+
+        let ext = uploadedItem.inferredExtension
+            ?? (stagedFile.fileExtension.isEmpty ? "mp3" : stagedFile.fileExtension)
+        let offlineFilename = "\(uploadedItem.id).\(ext)"
+        let offlineDestination = offlineDirectory.appendingPathComponent(offlineFilename)
+
+        var offlineRelativePath: String?
+        if fileManager.fileExists(atPath: offlineDestination.path) {
+            try? fileManager.removeItem(at: offlineDestination)
+        }
+        do {
+            try fileManager.moveItem(at: stagedFile.stagedURL, to: offlineDestination)
+            excludeFromBackup(offlineDestination)
+            touchFile(offlineDestination)
+            offlineRelativePath = "DriveOffline/\(offlineFilename)"
+        } catch {
+            do {
+                try fileManager.copyItem(at: stagedFile.stagedURL, to: offlineDestination)
+                excludeFromBackup(offlineDestination)
+                touchFile(offlineDestination)
+                offlineRelativePath = "DriveOffline/\(offlineFilename)"
+            } catch {
+                offlineRelativePath = nil
+            }
+        }
+
+        let newTrackID = "gdrive-\(uploadedItem.id)"
+        let artworkPath = saveArtworkIfPresent(stagedFile.artworkData, trackID: newTrackID)
+        let cleanedAlbum = stagedFile.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAlbumName = cleanedAlbum.isEmpty ? Self.localUploadsAlbumName : cleanedAlbum
+        let resolvedFileSize = uploadedItem.size ?? stagedFile.fileSize
+
+        var stampedItem = uploadedItem
+        stampedItem.dateAdded = dateAdded
+
+        let now = Date()
+        if let existingIdx = driveAlbums.firstIndex(where: { $0.id == uploadsFolderID }) {
+            var updatedAlbum = driveAlbums[existingIdx]
+            updatedAlbum.items.removeAll { $0.id == stampedItem.id }
+            updatedAlbum.items.insert(stampedItem, at: 0)
+            updatedAlbum.lastRefreshed = now
+            saveDriveAlbum(updatedAlbum)
+        } else {
+            let newAlbum = DriveAlbum(
+                id: uploadsFolderID,
+                name: Self.localUploadsAlbumName,
+                items: [stampedItem],
+                dateAdded: now,
+                lastRefreshed: now
+            )
+            saveDriveAlbum(newAlbum)
+        }
+
+        let driveTrack = Track(
+            id: newTrackID,
+            title: stagedFile.title,
+            artist: stagedFile.artist,
+            album: resolvedAlbumName,
+            duration: stagedFile.duration,
+            source: .googleDrive,
+            localRelativePath: offlineRelativePath,
+            driveFileId: uploadedItem.id,
+            mimeType: uploadedItem.mimeType,
+            fileExtension: ext,
+            fileSize: resolvedFileSize,
+            artworkRelativePath: artworkPath,
+            dateAdded: dateAdded
+        )
+
+        if offlineRelativePath != nil {
+            libraryService?.registerOfflineDriveTrack(driveTrack)
+        }
+        refreshStorageIndexes()
+        if offlineRelativePath != nil {
+            enforceCacheLimit(protectedFileIDs: protectedFileIDs)
+        }
+
+        return driveTrack
     }
 
     /// Uploads user-selected local iPhone tracks into `FFmini Music/Local Uploads` in Google Drive

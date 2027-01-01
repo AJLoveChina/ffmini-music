@@ -12,12 +12,63 @@ struct UploadLocalMusicView: View {
     @Environment(AudioPlayerService.self) private var player
     @Environment(\.dismiss) private var dismiss
 
+    private struct FailedDisplayItem: Identifiable {
+        let id: String
+        let title: String
+        let reason: String
+    }
+
+    private enum UploadResultState {
+        case localLibrary(GoogleDriveService.LocalUploadBatchResult)
+        case directFiles(GoogleDriveService.DirectUploadBatchResult)
+
+        var uploadedCount: Int {
+            switch self {
+            case .localLibrary(let result): return result.converted.count
+            case .directFiles(let result): return result.uploadedTracks.count
+            }
+        }
+
+        var failedCount: Int {
+            switch self {
+            case .localLibrary(let result): return result.failed.count
+            case .directFiles(let result): return result.failed.count
+            }
+        }
+
+        var wasCancelled: Bool {
+            switch self {
+            case .localLibrary(let result): return result.wasCancelled
+            case .directFiles(let result): return result.wasCancelled
+            }
+        }
+
+        var folderDisplayPath: String {
+            switch self {
+            case .localLibrary(let result): return result.folderDisplayPath
+            case .directFiles(let result): return result.folderDisplayPath
+            }
+        }
+
+        var failedItems: [FailedDisplayItem] {
+            switch self {
+            case .localLibrary(let result):
+                return result.failed.map { FailedDisplayItem(id: $0.id, title: $0.track.title, reason: $0.reason) }
+            case .directFiles(let result):
+                return result.failed.map { FailedDisplayItem(id: $0.id, title: $0.file.title, reason: $0.reason) }
+            }
+        }
+    }
+
     @State private var selectedTrackIDs: Set<String> = []
     @State private var hasAppliedInitialSelection = false
     @State private var searchText = ""
+    @State private var isShowingFileImporter = false
+    @State private var isPreparingFiles = false
     @State private var isUploading = false
     @State private var uploadProgress: GoogleDriveService.LocalUploadProgress?
-    @State private var batchResult: GoogleDriveService.LocalUploadBatchResult?
+    @State private var resultState: UploadResultState?
+    @State private var stagedFilesForCleanup: [GoogleDriveService.StagedDirectUploadFile] = []
     @State private var uploadTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
@@ -33,6 +84,10 @@ struct UploadLocalMusicView: View {
 
     private var isAuthorizedForDrive: Bool {
         googleAuth.isSignedIn && googleAuth.hasDriveScope
+    }
+
+    private var isBusyUploading: Bool {
+        isPreparingFiles || isUploading
     }
 
     private var localTracks: [Track] {
@@ -79,31 +134,31 @@ struct UploadLocalMusicView: View {
         Group {
             if !isAuthorizedForDrive {
                 signInRequiredView
-            } else if isUploading {
+            } else if isBusyUploading {
                 uploadingView
-            } else if let result = batchResult {
+            } else if let result = resultState {
                 resultView(result: result)
             } else if localTracks.isEmpty {
-                emptyLocalTracksView
+                directUploadEmptyStateView
             } else {
                 selectionListView
             }
         }
         .navigationTitle("Upload to Google Drive")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(isUploading)
-        .interactiveDismissDisabled(isUploading)
+        .navigationBarBackButtonHidden(isBusyUploading)
+        .interactiveDismissDisabled(isBusyUploading)
         .toolbar {
             if isPresentedModally {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(batchResult != nil ? "Done" : "Close") {
+                    Button(resultState != nil ? "Done" : "Close") {
                         dismiss()
                     }
-                    .disabled(isUploading)
+                    .disabled(isBusyUploading)
                 }
             }
 
-            if isAuthorizedForDrive && !isUploading && batchResult == nil && !filteredTracks.isEmpty {
+            if isAuthorizedForDrive && !isBusyUploading && resultState == nil && !filteredTracks.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(allVisibleSelected ? "Clear" : "Select All") {
                         toggleSelectAllVisible()
@@ -111,8 +166,27 @@ struct UploadLocalMusicView: View {
                 }
             }
         }
+        .fileImporter(
+            isPresented: $isShowingFileImporter,
+            allowedContentTypes: LocalMusicLibraryService.supportedDocumentTypes,
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
+                startDirectUploadFromPickedURLs(urls)
+            case .failure(let error):
+                errorMessage = error.localizedDescription
+            }
+        }
         .onAppear {
             applyInitialSelectionIfNeeded()
+        }
+        .onDisappear {
+            if !isBusyUploading && !stagedFilesForCleanup.isEmpty {
+                GoogleDriveService.cleanupStagedDirectUploadFiles(stagedFilesForCleanup)
+                stagedFilesForCleanup = []
+            }
         }
         .onChange(of: library.catalogRevision) { _, _ in
             pruneStaleSelection()
@@ -136,7 +210,7 @@ struct UploadLocalMusicView: View {
         ContentUnavailableView {
             Label("Google Drive Required", systemImage: "icloud.and.arrow.up")
         } description: {
-            Text("Sign in with Google Drive to upload your local iPhone music to \(GoogleDriveService.localUploadsDisplayPath).")
+            Text("Sign in with Google Drive to upload your iPhone music to \(GoogleDriveService.localUploadsDisplayPath).")
         } actions: {
             if googleAuth.isSignedIn {
                 Button("Connect Google Drive") {
@@ -154,11 +228,24 @@ struct UploadLocalMusicView: View {
         }
     }
 
-    private var emptyLocalTracksView: some View {
+    private var directUploadEmptyStateView: some View {
         ContentUnavailableView {
-            Label("No Local Music", systemImage: "iphone")
+            Label("Upload Music from iPhone", systemImage: "icloud.and.arrow.up")
         } description: {
-            Text("Only music you've already imported from your iPhone appears here. Add local files in the Library tab first.")
+            Text("Select audio files (MP3, M4A, FLAC, WAV) from your iPhone to upload directly to \(GoogleDriveService.localUploadsDisplayPath) and list them in your Library.")
+        } actions: {
+            Button {
+                isShowingFileImporter = true
+            } label: {
+                Label("Select Files from iPhone", systemImage: "folder.badge.plus")
+                    .font(.body.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: 12))
+            .controlSize(.large)
+            .padding(.top, 4)
         }
     }
 
@@ -183,8 +270,14 @@ struct UploadLocalMusicView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.vertical, 2)
+
+                Button {
+                    isShowingFileImporter = true
+                } label: {
+                    Label("Select Files from iPhone…", systemImage: "folder.badge.plus")
+                }
             } footer: {
-                Text("Uploaded songs are converted into offline Google Drive tracks so there are no duplicates. They remain playable offline and can be shared with friends.")
+                Text("Uploaded songs are saved to Google Drive and listed in your Library as offline Drive tracks with no duplicates.")
             }
 
             Section {
@@ -268,7 +361,7 @@ struct UploadLocalMusicView: View {
                     .padding(.top, 2)
 
                 Button {
-                    startUpload(tracks: selectedTracks)
+                    startLocalLibraryUpload(tracks: selectedTracks)
                 } label: {
                     Label(uploadButtonTitle, systemImage: "icloud.and.arrow.up")
                         .font(.body.weight(.semibold))
@@ -301,7 +394,10 @@ struct UploadLocalMusicView: View {
                             .controlSize(.regular)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            if let progress = uploadProgress {
+                            if isPreparingFiles {
+                                Text("Preparing selected files…")
+                                    .font(.headline)
+                            } else if let progress = uploadProgress {
                                 Text("Uploading \(progress.currentIndex) of \(progress.totalCount)")
                                     .font(.headline)
                             } else {
@@ -315,14 +411,14 @@ struct UploadLocalMusicView: View {
 
                         Spacer(minLength: 0)
 
-                        if let progress = uploadProgress {
+                        if !isPreparingFiles, let progress = uploadProgress {
                             Text("\(Int((progress.overallFraction * 100).rounded()))%")
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
 
-                    if let progress = uploadProgress {
+                    if !isPreparingFiles, let progress = uploadProgress {
                         ProgressView(value: progress.overallFraction)
                         Text(progress.trackTitle)
                             .font(.subheadline)
@@ -335,7 +431,7 @@ struct UploadLocalMusicView: View {
                 }
                 .padding(.vertical, 8)
             } footer: {
-                Text("Keep FFmini Music open while uploading. Each finished song is saved to Google Drive immediately.")
+                Text("Keep FFmini Music open while uploading. Each finished song is saved to Google Drive and added to your Library immediately.")
             }
         }
         .listStyle(.insetGrouped)
@@ -361,10 +457,11 @@ struct UploadLocalMusicView: View {
         }
     }
 
-    private func resultView(result: GoogleDriveService.LocalUploadBatchResult) -> some View {
-        let uploadedCount = result.converted.count
-        let failedCount = result.failed.count
+    private func resultView(result: UploadResultState) -> some View {
+        let uploadedCount = result.uploadedCount
+        let failedCount = result.failedCount
         let isFullSuccess = failedCount == 0 && !result.wasCancelled && uploadedCount > 0
+        let failedItems = result.failedItems
 
         return List {
             Section {
@@ -385,9 +482,9 @@ struct UploadLocalMusicView: View {
                             .multilineTextAlignment(.center)
                     }
 
-                    if !result.failed.isEmpty {
+                    if failedCount > 0 {
                         Button {
-                            retryFailed(result.failed)
+                            retryFailed(from: result)
                         } label: {
                             Label(
                                 "Retry Failed (\(failedCount))",
@@ -401,12 +498,23 @@ struct UploadLocalMusicView: View {
                         .buttonBorderShape(.roundedRectangle(radius: 12))
                     }
 
+                    Button {
+                        isShowingFileImporter = true
+                    } label: {
+                        Label("Select More Files from iPhone", systemImage: "folder.badge.plus")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.roundedRectangle(radius: 12))
+
                     if !localTracks.isEmpty {
                         Button {
-                            batchResult = nil
+                            clearResultAndCleanupStagedFiles()
                             selectedTrackIDs = []
                         } label: {
-                            Text("Upload More Local Music")
+                            Text("Upload More Local Library Music")
                                 .font(.body.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
@@ -415,7 +523,7 @@ struct UploadLocalMusicView: View {
                         .buttonBorderShape(.roundedRectangle(radius: 12))
                     }
 
-                    if isPresentedModally && result.failed.isEmpty {
+                    if isPresentedModally && failedCount == 0 {
                         Button {
                             dismiss()
                         } label: {
@@ -431,11 +539,11 @@ struct UploadLocalMusicView: View {
                 .padding(.vertical, 12)
             }
 
-            if !result.failed.isEmpty {
+            if !failedItems.isEmpty {
                 Section("Failed Tracks (\(failedCount))") {
-                    ForEach(result.failed) { failure in
+                    ForEach(failedItems) { failure in
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(failure.track.title)
+                            Text(failure.title)
                                 .font(.subheadline.weight(.medium))
                                 .lineLimit(1)
                             Text(failure.reason)
@@ -452,34 +560,33 @@ struct UploadLocalMusicView: View {
 
     // MARK: - Helpers & Actions
 
-    private func resultTitle(for result: GoogleDriveService.LocalUploadBatchResult) -> String {
-        let count = result.converted.count
+    private func resultTitle(for result: UploadResultState) -> String {
         if result.wasCancelled {
             return "Upload Cancelled"
         }
-        if !result.failed.isEmpty {
-            return count > 0 ? "Upload Finished with Errors" : "Upload Failed"
+        if result.failedCount > 0 {
+            return result.uploadedCount > 0 ? "Upload Finished with Errors" : "Upload Failed"
         }
         return "Uploaded to Google Drive"
     }
 
-    private func resultSubtitle(for result: GoogleDriveService.LocalUploadBatchResult) -> String {
-        let count = result.converted.count
+    private func resultSubtitle(for result: UploadResultState) -> String {
+        let count = result.uploadedCount
         let songWord = count == 1 ? "song" : "songs"
         if result.wasCancelled {
             if count > 0 {
-                return "\(count) \(songWord) finished uploading to \(result.folderDisplayPath) before cancelling."
+                return "\(count) \(songWord) finished uploading to \(result.folderDisplayPath) and was added to your Library before cancelling."
             }
             return "No songs were uploaded."
         }
-        if !result.failed.isEmpty {
-            let failedWord = result.failed.count == 1 ? "song" : "songs"
+        if result.failedCount > 0 {
+            let failedWord = result.failedCount == 1 ? "song" : "songs"
             if count > 0 {
-                return "Uploaded \(count) \(songWord) to \(result.folderDisplayPath). \(result.failed.count) \(failedWord) failed."
+                return "Uploaded \(count) \(songWord) to \(result.folderDisplayPath). \(result.failedCount) \(failedWord) failed."
             }
-            return "\(result.failed.count) \(failedWord) could not be uploaded."
+            return "\(result.failedCount) \(failedWord) could not be uploaded."
         }
-        return "\(count) \(songWord) saved to \(result.folderDisplayPath). Available offline and ready to share."
+        return "\(count) \(songWord) saved to \(result.folderDisplayPath) and added to your Library. Available offline and ready to share."
     }
 
     private func applyInitialSelectionIfNeeded() {
@@ -513,12 +620,20 @@ struct UploadLocalMusicView: View {
         }
     }
 
-    private func startUpload(tracks targets: [Track]) {
-        guard !targets.isEmpty, !isUploading else { return }
+    private func clearResultAndCleanupStagedFiles() {
+        if !stagedFilesForCleanup.isEmpty {
+            GoogleDriveService.cleanupStagedDirectUploadFiles(stagedFilesForCleanup)
+            stagedFilesForCleanup = []
+        }
+        resultState = nil
+    }
+
+    private func startLocalLibraryUpload(tracks targets: [Track]) {
+        guard !targets.isEmpty, !isBusyUploading else { return }
         uploadTask?.cancel()
+        clearResultAndCleanupStagedFiles()
         isUploading = true
         uploadProgress = nil
-        batchResult = nil
         errorMessage = nil
 
         uploadTask = Task {
@@ -543,7 +658,7 @@ struct UploadLocalMusicView: View {
                 )
 
                 selectedTrackIDs.subtract(Set(result.converted.map(\.originalLocalTrackID)))
-                batchResult = result
+                resultState = .localLibrary(result)
 
                 if !result.converted.isEmpty {
                     let feedback = UINotificationFeedbackGenerator()
@@ -551,12 +666,14 @@ struct UploadLocalMusicView: View {
                     onCompleted?(result.converted.count)
                 }
             } catch is CancellationError {
-                batchResult = GoogleDriveService.LocalUploadBatchResult(
-                    folderID: "",
-                    folderDisplayPath: GoogleDriveService.localUploadsDisplayPath,
-                    converted: [],
-                    failed: [],
-                    wasCancelled: true
+                resultState = .localLibrary(
+                    GoogleDriveService.LocalUploadBatchResult(
+                        folderID: "",
+                        folderDisplayPath: GoogleDriveService.localUploadsDisplayPath,
+                        converted: [],
+                        failed: [],
+                        wasCancelled: true
+                    )
                 )
             } catch {
                 errorMessage = error.localizedDescription
@@ -564,14 +681,115 @@ struct UploadLocalMusicView: View {
         }
     }
 
-    private func retryFailed(_ failures: [GoogleDriveService.FailedLocalUpload]) {
-        let remainingByID = Dictionary(uniqueKeysWithValues: localTracks.map { ($0.id, $0) })
-        let retryTargets = failures.compactMap { remainingByID[$0.track.id] }
-        guard !retryTargets.isEmpty else {
-            batchResult = nil
-            return
+    private func startDirectUploadFromPickedURLs(_ urls: [URL]) {
+        guard !urls.isEmpty, !isBusyUploading else { return }
+        uploadTask?.cancel()
+        clearResultAndCleanupStagedFiles()
+        isPreparingFiles = true
+        uploadProgress = nil
+        errorMessage = nil
+
+        uploadTask = Task {
+            let stagingResult = await GoogleDriveService.stageFilesForDirectUpload(from: urls)
+            isPreparingFiles = false
+
+            guard !Task.isCancelled else {
+                GoogleDriveService.cleanupStagedDirectUploadFiles(stagingResult.staged)
+                uploadTask = nil
+                return
+            }
+
+            guard !stagingResult.staged.isEmpty else {
+                errorMessage = "Could not read the selected audio files from your iPhone."
+                uploadTask = nil
+                return
+            }
+
+            await runDirectUpload(stagedFiles: stagingResult.staged)
         }
-        startUpload(tracks: retryTargets)
+    }
+
+    private func startDirectUpload(stagedFiles: [GoogleDriveService.StagedDirectUploadFile]) {
+        guard !stagedFiles.isEmpty, !isBusyUploading else { return }
+        uploadTask?.cancel()
+        uploadProgress = nil
+        errorMessage = nil
+
+        uploadTask = Task {
+            await runDirectUpload(stagedFiles: stagedFiles)
+        }
+    }
+
+    private func runDirectUpload(stagedFiles: [GoogleDriveService.StagedDirectUploadFile]) async {
+        stagedFilesForCleanup = stagedFiles
+        isUploading = true
+        resultState = nil
+        defer {
+            isUploading = false
+            uploadProgress = nil
+            uploadTask = nil
+        }
+
+        do {
+            let result = try await driveService.uploadStagedFilesDirectly(
+                stagedFiles,
+                onProgress: { progress in
+                    uploadProgress = progress
+                }
+            )
+
+            // Keep staged files only for failed items so Retry Failed can reuse them;
+            // clean up any remaining un-uploaded staged files (e.g., after cancellation).
+            let failedIDs = Set(result.failed.map(\.file.id))
+            let toCleanup = stagedFiles.filter { !failedIDs.contains($0.id) }
+            GoogleDriveService.cleanupStagedDirectUploadFiles(toCleanup)
+            stagedFilesForCleanup = result.failed.map(\.file)
+
+            resultState = .directFiles(result)
+
+            if !result.uploadedTracks.isEmpty {
+                let feedback = UINotificationFeedbackGenerator()
+                feedback.notificationOccurred(result.failed.isEmpty ? .success : .warning)
+                onCompleted?(result.uploadedTracks.count)
+            }
+        } catch is CancellationError {
+            GoogleDriveService.cleanupStagedDirectUploadFiles(stagedFiles)
+            stagedFilesForCleanup = []
+            resultState = .directFiles(
+                GoogleDriveService.DirectUploadBatchResult(
+                    folderID: "",
+                    folderDisplayPath: GoogleDriveService.localUploadsDisplayPath,
+                    uploadedTracks: [],
+                    failed: [],
+                    wasCancelled: true
+                )
+            )
+        } catch {
+            // Retain staged files if an error happened before iterating so user isn't left broken,
+            // or clean up cleanly if they leave the screen.
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func retryFailed(from result: UploadResultState) {
+        switch result {
+        case .localLibrary(let localResult):
+            let remainingByID = Dictionary(uniqueKeysWithValues: localTracks.map { ($0.id, $0) })
+            let retryTargets = localResult.failed.compactMap { remainingByID[$0.track.id] }
+            guard !retryTargets.isEmpty else {
+                resultState = nil
+                return
+            }
+            startLocalLibraryUpload(tracks: retryTargets)
+
+        case .directFiles(let directResult):
+            let retryFiles = directResult.failed.map(\.file)
+            guard !retryFiles.isEmpty else {
+                clearResultAndCleanupStagedFiles()
+                return
+            }
+            startDirectUpload(stagedFiles: retryFiles)
+        }
     }
 
     private func cancelUpload() {

@@ -130,8 +130,10 @@ struct SettingsView: View {
                         HStack {
                             Text("Upload to Google Drive")
                             Spacer()
-                            Text("\(uploadableLocalTracksCount)")
-                                .foregroundStyle(.secondary)
+                            if uploadableLocalTracksCount > 0 {
+                                Text("\(uploadableLocalTracksCount) local")
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
 
