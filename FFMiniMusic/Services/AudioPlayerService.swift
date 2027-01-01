@@ -449,6 +449,15 @@ final class AudioPlayerService {
         removeTracksFromQueue(ids: [id])
     }
 
+    func replaceTrackInQueue(oldID: String, with updated: Track) {
+        let wasCurrent = queue.currentTrack?.id == oldID
+        queue.replaceTrack(id: oldID, with: updated)
+        if wasCurrent {
+            syncNowPlaying()
+            persistPlaybackState(force: true)
+        }
+    }
+
     func removeTracksFromQueue(ids: Set<String>) {
         guard !ids.isEmpty else { return }
         let wasPlayingOrLoading = isPlaying || isLoading

@@ -179,6 +179,20 @@ final class LocalMusicLibraryService {
         deletedDriveFileIDs.contains(fileId)
     }
 
+    /// Local audio tracks imported by the user whose audio files exist on disk and are not deleted.
+    var localUploadableTracks: [Track] {
+        tracks.filter { track in
+            guard track.source == .localFile,
+                  !deletedTrackIDs.contains(track.id),
+                  let relPath = track.localRelativePath,
+                  !relPath.isEmpty else {
+                return false
+            }
+            let url = baseDirectory.appendingPathComponent(relPath)
+            return fileManager.fileExists(atPath: url.path)
+        }
+    }
+
     // MARK: - Files App Import
 
     func importFiles(from urls: [URL]) async -> ImportSummary {

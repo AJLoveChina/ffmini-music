@@ -177,6 +177,15 @@ struct PlaybackQueue: Sendable {
         }
     }
 
+    mutating func replaceTrack(id oldID: String, with updated: Track) {
+        for idx in originalTracks.indices where originalTracks[idx].id == oldID {
+            originalTracks[idx] = updated
+        }
+        for idx in activeTracks.indices where activeTracks[idx].id == oldID {
+            activeTracks[idx] = updated
+        }
+    }
+
     mutating func removeTracks(ids: Set<String>) -> (wasCurrentRemoved: Bool, nextTrack: Track?) {
         guard !ids.isEmpty else { return (false, currentTrack) }
         originalTracks.removeAll { ids.contains($0.id) }

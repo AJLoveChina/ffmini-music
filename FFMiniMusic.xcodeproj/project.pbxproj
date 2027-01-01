@@ -44,6 +44,7 @@
 		100000400000000000000001 /* MusicShareService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000420000000000000001 /* MusicShareService.swift */; };
 		100000410000000000000001 /* ShareMusicView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000430000000000000001 /* ShareMusicView.swift */; };
 		100000420000000000000001 /* IncomingShareSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000440000000000000001 /* IncomingShareSheetView.swift */; };
+		100000430000000000000001 /* UploadLocalMusicView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000450000000000000001 /* UploadLocalMusicView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -96,6 +97,7 @@
 		200000420000000000000001 /* MusicShareService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicShareService.swift; sourceTree = "<group>"; };
 		200000430000000000000001 /* ShareMusicView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareMusicView.swift; sourceTree = "<group>"; };
 		200000440000000000000001 /* IncomingShareSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncomingShareSheetView.swift; sourceTree = "<group>"; };
+		200000450000000000000001 /* UploadLocalMusicView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadLocalMusicView.swift; sourceTree = "<group>"; };
 		200000900000000000000001 /* FFMiniMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FFMiniMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		200000910000000000000001 /* FFMiniMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FFMiniMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -246,6 +248,7 @@
 				200000400000000000000001 /* ManageTracksView.swift */,
 				200000430000000000000001 /* ShareMusicView.swift */,
 				200000440000000000000001 /* IncomingShareSheetView.swift */,
+				200000450000000000000001 /* UploadLocalMusicView.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -427,6 +430,7 @@
 				100000400000000000000001 /* MusicShareService.swift in Sources */,
 				100000410000000000000001 /* ShareMusicView.swift in Sources */,
 				100000420000000000000001 /* IncomingShareSheetView.swift in Sources */,
+				100000430000000000000001 /* UploadLocalMusicView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

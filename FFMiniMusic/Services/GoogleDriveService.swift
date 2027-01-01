@@ -3,6 +3,7 @@ import Foundation
 import GoogleSignIn
 import Observation
 import Security
+import UIKit
 
 enum DriveBatchHTTP {
     static let endpointURL = URL(string: "https://www.googleapis.com/batch/drive/v3")!
@@ -281,11 +282,97 @@ struct DriveFileListResponse: Decodable, Sendable {
 }
 
 private struct DriveAPIErrorEnvelope: Decodable {
+    struct Item: Decodable {
+        let reason: String?
+        let message: String?
+    }
     struct Body: Decodable {
         let code: Int?
         let message: String?
+        let errors: [Item]?
     }
     let error: Body?
+}
+
+@MainActor
+private final class UploadBackgroundTaskGuard {
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    init(name: String) {
+        taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor in
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard taskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(taskID)
+        taskID = .invalid
+    }
+}
+
+/// Thread-safe `URLSessionTaskDelegate` that reports upload byte progress for `URLSession.upload(for:fromFile:delegate:)`,
+/// throttled to avoid excessive main-thread UI updates.
+private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var isInvalidated = false
+    private var lastReportedTime: CFAbsoluteTime = 0
+    private var lastReportedFraction: Double = -1
+    private let expectedSize: Int64
+    private let minIntervalSeconds: CFAbsoluteTime
+    private let onProgress: @Sendable (Double) -> Void
+
+    init(
+        expectedSize: Int64,
+        minIntervalSeconds: CFAbsoluteTime = 0.12,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) {
+        self.expectedSize = expectedSize
+        self.minIntervalSeconds = minIntervalSeconds
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        let denominator = totalBytesExpectedToSend > 0 ? totalBytesExpectedToSend : expectedSize
+        guard denominator > 0 else { return }
+        let fraction = min(1.0, max(0.0, Double(totalBytesSent) / Double(denominator)))
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldEmit: Bool
+        lock.lock()
+        if isInvalidated {
+            shouldEmit = false
+        } else {
+            let elapsed = now - lastReportedTime
+            let delta = abs(fraction - lastReportedFraction)
+            if fraction >= 1.0 || lastReportedFraction < 0 || (elapsed >= minIntervalSeconds && delta >= 0.01) {
+                lastReportedTime = now
+                lastReportedFraction = fraction
+                shouldEmit = true
+            } else {
+                shouldEmit = false
+            }
+        }
+        lock.unlock()
+
+        if shouldEmit {
+            onProgress(fraction)
+        }
+    }
+
+    func invalidate() {
+        lock.lock()
+        isInvalidated = true
+        lock.unlock()
+    }
 }
 
 /// Thread-safe `URLSessionTaskDelegate` that observes download progress via KVO for `URLSession.download(for:delegate:)`,
@@ -453,6 +540,45 @@ final class GoogleDriveService: DriveAudioResolving {
     static let legacyMaxCacheSizeMBDefaultsKey = "ffmini.drive.maxCacheSizeMB"
     static let minimumAvailableStorageBytes: Int64 = 1_000_000_000
     static let lowStorageWarningThresholdBytes: Int64 = 2_000_000_000
+    static let localUploadsRootFolderName = "FFmini Music"
+    static let localUploadsSubfolderName = "Local Uploads"
+    static let localUploadsAlbumName = "Local Uploads"
+    static let localUploadsDisplayPath = "FFmini Music / Local Uploads"
+
+    struct LocalUploadProgress: Equatable, Sendable {
+        let currentIndex: Int
+        let totalCount: Int
+        let trackID: String
+        let trackTitle: String
+        let trackFraction: Double
+
+        var overallFraction: Double {
+            guard totalCount > 0 else { return 0 }
+            let completed = Double(max(0, currentIndex - 1))
+            let clampedTrack = min(1.0, max(0.0, trackFraction))
+            return min(1.0, max(0.0, (completed + clampedTrack) / Double(totalCount)))
+        }
+    }
+
+    struct FailedLocalUpload: Identifiable, Sendable {
+        var id: String { track.id }
+        let track: Track
+        let reason: String
+    }
+
+    struct ConvertedLocalUpload: Sendable {
+        let originalLocalTrackID: String
+        let convertedTrack: Track
+        let uploadedItem: DriveItem
+    }
+
+    struct LocalUploadBatchResult: Sendable {
+        let folderID: String
+        let folderDisplayPath: String
+        let converted: [ConvertedLocalUpload]
+        let failed: [FailedLocalUpload]
+        let wasCancelled: Bool
+    }
 
     nonisolated static func deviceAvailableStorageBytes() -> Int64? {
         let homeURL = URL(fileURLWithPath: NSHomeDirectory())
@@ -2339,7 +2465,26 @@ final class GoogleDriveService: DriveAudioResolving {
         localFileURL: URL,
         fileName: String,
         mimeType: String,
-        folderId: String
+        folderId: String,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> DriveItem {
+        try await performUploadAudioFile(
+            localFileURL: localFileURL,
+            fileName: fileName,
+            mimeType: mimeType,
+            folderId: folderId,
+            onProgress: onProgress,
+            allowRetry: true
+        )
+    }
+
+    private func performUploadAudioFile(
+        localFileURL: URL,
+        fileName: String,
+        mimeType: String,
+        folderId: String,
+        onProgress: (@Sendable (Double) -> Void)?,
+        allowRetry: Bool
     ) async throws -> DriveItem {
         let fileSize = (try? fileManager.attributesOfItem(atPath: localFileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         let resolvedMimeType = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -2380,6 +2525,16 @@ final class GoogleDriveService: DriveAudioResolving {
         guard let initHTTP = initResponse as? HTTPURLResponse else {
             throw DriveError.invalidResponse
         }
+        if initHTTP.statusCode == 401 && allowRetry {
+            return try await performUploadAudioFile(
+                localFileURL: localFileURL,
+                fileName: fileName,
+                mimeType: mimeType,
+                folderId: folderId,
+                onProgress: onProgress,
+                allowRetry: false
+            )
+        }
         guard (200...299).contains(initHTTP.statusCode),
               let location = initHTTP.value(forHTTPHeaderField: "Location"),
               let uploadURL = URL(string: location) else {
@@ -2394,9 +2549,26 @@ final class GoogleDriveService: DriveAudioResolving {
             uploadRequest.setValue("\(fileSize)", forHTTPHeaderField: "Content-Length")
         }
 
-        let (uploadData, uploadResponse) = try await session.upload(for: uploadRequest, fromFile: localFileURL)
+        let uploadDelegate = onProgress.map { UploadProgressDelegate(expectedSize: fileSize, onProgress: $0) }
+        defer { uploadDelegate?.invalidate() }
+
+        let (uploadData, uploadResponse) = try await session.upload(
+            for: uploadRequest,
+            fromFile: localFileURL,
+            delegate: uploadDelegate
+        )
         guard let uploadHTTP = uploadResponse as? HTTPURLResponse else {
             throw DriveError.invalidResponse
+        }
+        if uploadHTTP.statusCode == 401 && allowRetry {
+            return try await performUploadAudioFile(
+                localFileURL: localFileURL,
+                fileName: fileName,
+                mimeType: mimeType,
+                folderId: folderId,
+                onProgress: onProgress,
+                allowRetry: false
+            )
         }
         guard (200...299).contains(uploadHTTP.statusCode) else {
             throw Self.parseAPIError(statusCode: uploadHTTP.statusCode, data: uploadData)
@@ -2406,7 +2578,336 @@ final class GoogleDriveService: DriveAudioResolving {
         guard let driveItem = rawFile.toDriveItem() else {
             throw DriveError.invalidResponse
         }
+        onProgress?(1.0)
         return driveItem
+    }
+
+    // MARK: - Local Music Upload & Promotion to Google Drive
+
+    /// Constructs a clean, human-readable Google Drive filename from local track metadata
+    /// instead of uploading the internal `<UUID>.<ext>` filename.
+    nonisolated static func uploadFileName(for track: Track) -> String {
+        let rawExt = (track.fileExtension?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+        let pathExt = track.localRelativePath.map { ($0 as NSString).pathExtension.lowercased() } ?? ""
+        let resolvedExt: String
+        if !rawExt.isEmpty {
+            resolvedExt = rawExt
+        } else if !pathExt.isEmpty {
+            resolvedExt = pathExt
+        } else {
+            resolvedExt = "mp3"
+        }
+
+        let cleanTitle = CJKTextDecoder.repairMojibakeIfNeeded(track.title)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = CJKTextDecoder.repairMojibakeIfNeeded(track.cleanedArtist)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let combinedBase: String
+        if !cleanArtist.isEmpty && !cleanTitle.isEmpty && !cleanTitle.localizedCaseInsensitiveContains(cleanArtist) {
+            combinedBase = "\(cleanArtist) - \(cleanTitle)"
+        } else if !cleanTitle.isEmpty {
+            combinedBase = cleanTitle
+        } else if !cleanArtist.isEmpty {
+            combinedBase = cleanArtist
+        } else {
+            combinedBase = "Untitled Track"
+        }
+
+        let sanitized = sanitizeDriveFilenameBase(combinedBase)
+        let lowerSuffix = ".\(resolvedExt)"
+        if sanitized.lowercased().hasSuffix(lowerSuffix) {
+            return sanitized
+        }
+        return "\(sanitized).\(resolvedExt)"
+    }
+
+    nonisolated private static func sanitizeDriveFilenameBase(_ raw: String) -> String {
+        let replaced = raw
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\0", with: "")
+        let collapsed = replaced
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let limited = String(collapsed.prefix(180)).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        return limited.isEmpty ? "Untitled Track" : limited
+    }
+
+    nonisolated static func uploadMimeType(for track: Track) -> String {
+        if let existing = track.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return existing
+        }
+        let ext = (track.fileExtension ?? track.localRelativePath.map { ($0 as NSString).pathExtension } ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            .lowercased()
+        switch ext {
+        case "mp3": return "audio/mpeg"
+        case "m4a", "aac", "alac", "mp4": return "audio/mp4"
+        case "flac": return "audio/flac"
+        case "wav": return "audio/wav"
+        case "aiff", "aif": return "audio/aiff"
+        case "ogg": return "audio/ogg"
+        case "caf": return "audio/x-caf"
+        default: return "audio/mpeg"
+        }
+    }
+
+    /// Uploads user-selected local iPhone tracks into `FFmini Music/Local Uploads` in Google Drive
+    /// and promotes each uploaded track into an offline Google Drive track (no duplicate rows,
+    /// preserving metadata, artwork, and library order, and immediately shareable via Share Music).
+    func uploadLocalTracks(
+        _ tracks: [Track],
+        onTrackConverted: (@MainActor (ConvertedLocalUpload) -> Void)? = nil,
+        onProgress: @escaping @MainActor @Sendable (LocalUploadProgress) -> Void
+    ) async throws -> LocalUploadBatchResult {
+        let localTargets = tracks.filter { $0.source == .localFile }
+        guard !localTargets.isEmpty else {
+            return LocalUploadBatchResult(
+                folderID: "",
+                folderDisplayPath: Self.localUploadsDisplayPath,
+                converted: [],
+                failed: [],
+                wasCancelled: false
+            )
+        }
+
+        let backgroundTask = UploadBackgroundTaskGuard(name: "FFminiLocalMusicUpload")
+        defer { backgroundTask.end() }
+
+        let rootFolderID = try await findOrCreateAppFolder(named: Self.localUploadsRootFolderName)
+        let uploadsFolderID = try await findOrCreateAppFolder(
+            named: Self.localUploadsSubfolderName,
+            parentFolderId: rootFolderID
+        )
+
+        var converted: [ConvertedLocalUpload] = []
+        var failed: [FailedLocalUpload] = []
+        var protectedUploadedFileIDs = Set<String>()
+        var wasCancelled = false
+
+        for (index, localTrack) in localTargets.enumerated() {
+            if Task.isCancelled {
+                wasCancelled = true
+                break
+            }
+
+            let trackNumber = index + 1
+            onProgress(
+                LocalUploadProgress(
+                    currentIndex: trackNumber,
+                    totalCount: localTargets.count,
+                    trackID: localTrack.id,
+                    trackTitle: localTrack.title,
+                    trackFraction: 0
+                )
+            )
+
+            guard let localFileURL = resolvedDocumentFileURL(forRelativePath: localTrack.localRelativePath),
+                  fileManager.fileExists(atPath: localFileURL.path) else {
+                failed.append(
+                    FailedLocalUpload(
+                        track: localTrack,
+                        reason: "Local audio file could not be found on this device."
+                    )
+                )
+                continue
+            }
+
+            let fileName = Self.uploadFileName(for: localTrack)
+            let mimeType = Self.uploadMimeType(for: localTrack)
+
+            do {
+                let uploadedItem = try await uploadAudioFile(
+                    localFileURL: localFileURL,
+                    fileName: fileName,
+                    mimeType: mimeType,
+                    folderId: uploadsFolderID
+                ) { fraction in
+                    Task { @MainActor in
+                        onProgress(
+                            LocalUploadProgress(
+                                currentIndex: trackNumber,
+                                totalCount: localTargets.count,
+                                trackID: localTrack.id,
+                                trackTitle: localTrack.title,
+                                trackFraction: fraction * 0.95
+                            )
+                        )
+                    }
+                }
+
+                protectedUploadedFileIDs.insert(uploadedItem.id)
+                let conversion = convertLocalTrackToOfflineDriveTrack(
+                    localTrack: localTrack,
+                    localFileURL: localFileURL,
+                    uploadedItem: uploadedItem,
+                    uploadsFolderID: uploadsFolderID,
+                    protectedFileIDs: protectedUploadedFileIDs
+                )
+                converted.append(conversion)
+                onTrackConverted?(conversion)
+
+                onProgress(
+                    LocalUploadProgress(
+                        currentIndex: trackNumber,
+                        totalCount: localTargets.count,
+                        trackID: localTrack.id,
+                        trackTitle: localTrack.title,
+                        trackFraction: 1.0
+                    )
+                )
+            } catch is CancellationError {
+                wasCancelled = true
+                break
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                wasCancelled = true
+                break
+            } catch {
+                failed.append(
+                    FailedLocalUpload(
+                        track: localTrack,
+                        reason: error.localizedDescription
+                    )
+                )
+            }
+        }
+
+        return LocalUploadBatchResult(
+            folderID: uploadsFolderID,
+            folderDisplayPath: Self.localUploadsDisplayPath,
+            converted: converted,
+            failed: failed,
+            wasCancelled: wasCancelled
+        )
+    }
+
+    private func convertLocalTrackToOfflineDriveTrack(
+        localTrack: Track,
+        localFileURL: URL,
+        uploadedItem: DriveItem,
+        uploadsFolderID: String,
+        protectedFileIDs: Set<String>
+    ) -> ConvertedLocalUpload {
+        ensureDirectoriesExist()
+
+        let urlExt = localFileURL.pathExtension.lowercased()
+        let ext = uploadedItem.inferredExtension
+            ?? localTrack.fileExtension
+            ?? (urlExt.isEmpty ? "mp3" : urlExt)
+        let offlineFilename = "\(uploadedItem.id).\(ext)"
+        let offlineDestination = offlineDirectory.appendingPathComponent(offlineFilename)
+
+        var offlineRelativePath: String?
+        if fileManager.fileExists(atPath: offlineDestination.path) {
+            try? fileManager.removeItem(at: offlineDestination)
+        }
+        do {
+            try fileManager.copyItem(at: localFileURL, to: offlineDestination)
+            excludeFromBackup(offlineDestination)
+            touchFile(offlineDestination)
+            offlineRelativePath = "DriveOffline/\(offlineFilename)"
+        } catch {
+            // If copying failed (e.g., tight free disk space), fall back to moving the file so
+            // no extra storage is required and the track remains available offline.
+            do {
+                try fileManager.moveItem(at: localFileURL, to: offlineDestination)
+                excludeFromBackup(offlineDestination)
+                touchFile(offlineDestination)
+                offlineRelativePath = "DriveOffline/\(offlineFilename)"
+            } catch {
+                offlineRelativePath = nil
+            }
+        }
+
+        let newTrackID = "gdrive-\(uploadedItem.id)"
+        var promotedArtworkPath: String?
+        if let oldArtworkURL = resolvedDocumentFileURL(forRelativePath: localTrack.artworkRelativePath),
+           fileManager.fileExists(atPath: oldArtworkURL.path) {
+            let artworkDir = documentsDirectory.appendingPathComponent("Artwork", isDirectory: true)
+            try? fileManager.createDirectory(at: artworkDir, withIntermediateDirectories: true)
+            excludeFromBackup(artworkDir)
+            let safeID = newTrackID.replacingOccurrences(of: "/", with: "_")
+            let artworkExt = oldArtworkURL.pathExtension.isEmpty ? "jpg" : oldArtworkURL.pathExtension
+            let newArtworkFilename = "\(safeID).\(artworkExt)"
+            let newArtworkURL = artworkDir.appendingPathComponent(newArtworkFilename)
+            if fileManager.fileExists(atPath: newArtworkURL.path) {
+                try? fileManager.removeItem(at: newArtworkURL)
+            }
+            if (try? fileManager.copyItem(at: oldArtworkURL, to: newArtworkURL)) != nil {
+                excludeFromBackup(newArtworkURL)
+                promotedArtworkPath = "Artwork/\(newArtworkFilename)"
+            }
+        }
+
+        let resolvedAlbumName = localTrack.cleanedAlbum.isEmpty
+            ? Self.localUploadsAlbumName
+            : localTrack.cleanedAlbum
+        let resolvedFileSize = uploadedItem.size ?? localTrack.fileSize
+
+        var stampedItem = uploadedItem
+        stampedItem.dateAdded = localTrack.dateAdded
+
+        let now = Date()
+        if let existingIdx = driveAlbums.firstIndex(where: { $0.id == uploadsFolderID }) {
+            var updatedAlbum = driveAlbums[existingIdx]
+            updatedAlbum.items.removeAll { $0.id == stampedItem.id }
+            updatedAlbum.items.insert(stampedItem, at: 0)
+            updatedAlbum.lastRefreshed = now
+            saveDriveAlbum(updatedAlbum)
+        } else {
+            let newAlbum = DriveAlbum(
+                id: uploadsFolderID,
+                name: Self.localUploadsAlbumName,
+                items: [stampedItem],
+                dateAdded: now,
+                lastRefreshed: now
+            )
+            saveDriveAlbum(newAlbum)
+        }
+
+        let convertedTrack = Track(
+            id: newTrackID,
+            title: localTrack.title,
+            artist: localTrack.artist,
+            album: resolvedAlbumName,
+            duration: localTrack.duration,
+            source: .googleDrive,
+            localRelativePath: offlineRelativePath,
+            driveFileId: uploadedItem.id,
+            mimeType: uploadedItem.mimeType,
+            fileExtension: ext,
+            fileSize: resolvedFileSize,
+            artworkRelativePath: promotedArtworkPath,
+            dateAdded: localTrack.dateAdded
+        )
+
+        if offlineRelativePath != nil {
+            libraryService?.registerOfflineDriveTrack(convertedTrack)
+        }
+        libraryService?.removeTrack(localTrack)
+        refreshStorageIndexes()
+        if offlineRelativePath != nil {
+            enforceCacheLimit(protectedFileIDs: protectedFileIDs)
+        }
+
+        return ConvertedLocalUpload(
+            originalLocalTrackID: localTrack.id,
+            convertedTrack: convertedTrack,
+            uploadedItem: stampedItem
+        )
+    }
+
+    private func resolvedDocumentFileURL(forRelativePath relativePath: String?) -> URL? {
+        guard let relativePath, !relativePath.isEmpty else { return nil }
+        return documentsDirectory.appendingPathComponent(relativePath)
     }
 
     /// Downloads small publicly shared data (such as `share.json`) directly from Google Drive without an API key.
@@ -2719,10 +3220,18 @@ final class GoogleDriveService: DriveAudioResolving {
     }
 
     private static func parseAPIError(statusCode: Int, data: Data) -> DriveError {
-        if let envelope = try? JSONDecoder().decode(DriveAPIErrorEnvelope.self, from: data),
-           let message = envelope.error?.message,
-           !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .apiError(statusCode: statusCode, message: message)
+        if let envelope = try? JSONDecoder().decode(DriveAPIErrorEnvelope.self, from: data) {
+            if let errors = envelope.error?.errors,
+               errors.contains(where: { $0.reason == "storageQuotaExceeded" }) {
+                return .apiError(
+                    statusCode: statusCode,
+                    message: "Your Google Drive storage is full. Free up space in Google Drive and try again."
+                )
+            }
+            if let message = envelope.error?.message,
+               !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .apiError(statusCode: statusCode, message: message)
+            }
         }
         if statusCode == 401 {
             return .apiError(statusCode: statusCode, message: "Your Google session expired. Please sign in again.")

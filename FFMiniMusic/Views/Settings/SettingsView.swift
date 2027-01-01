@@ -68,6 +68,10 @@ struct SettingsView: View {
         return "\(count) \(count == 1 ? "track" : "tracks")"
     }
 
+    private var uploadableLocalTracksCount: Int {
+        library.localUploadableTracks.count
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -117,6 +121,17 @@ struct SettingsView: View {
                                 Text(shareStatusText)
                                     .foregroundStyle(.secondary)
                             }
+                        }
+                    }
+
+                    NavigationLink {
+                        UploadLocalMusicView()
+                    } label: {
+                        HStack {
+                            Text("Upload to Google Drive")
+                            Spacer()
+                            Text("\(uploadableLocalTracksCount)")
+                                .foregroundStyle(.secondary)
                         }
                     }
 

@@ -3001,6 +3001,270 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(deletedPermissionFileIDs, ["track-private"])
     }
 
+    // MARK: - Local Music Upload to Google Drive Tests
+
+    func testUploadFileNameAndMimeTypeGeneration() {
+        let withArtist = Track(
+            title: "晴天",
+            artist: "周杰伦",
+            source: .localFile,
+            localRelativePath: "LocalMusic/abc-123.mp3",
+            fileExtension: "mp3"
+        )
+        XCTAssertEqual(GoogleDriveService.uploadFileName(for: withArtist), "周杰伦 - 晴天.mp3")
+        XCTAssertEqual(GoogleDriveService.uploadMimeType(for: withArtist), "audio/mpeg")
+
+        let titleAlreadyHasArtist = Track(
+            title: "Coldplay - Yellow",
+            artist: "Coldplay",
+            source: .localFile,
+            localRelativePath: "LocalMusic/def-456.flac",
+            fileExtension: "flac"
+        )
+        XCTAssertEqual(GoogleDriveService.uploadFileName(for: titleAlreadyHasArtist), "Coldplay - Yellow.flac")
+        XCTAssertEqual(GoogleDriveService.uploadMimeType(for: titleAlreadyHasArtist), "audio/flac")
+
+        let unsafeChars = Track(
+            title: "Track 1/2: Live\nMix",
+            artist: "",
+            source: .localFile,
+            localRelativePath: "LocalMusic/xyz.m4a",
+            fileExtension: "m4a"
+        )
+        XCTAssertEqual(GoogleDriveService.uploadFileName(for: unsafeChars), "Track 1-2- Live Mix.m4a")
+        XCTAssertEqual(GoogleDriveService.uploadMimeType(for: unsafeChars), "audio/mp4")
+
+        let alreadyHasExtension = Track(
+            title: "Demo.mp3",
+            artist: "",
+            source: .localFile,
+            localRelativePath: "LocalMusic/demo.mp3",
+            fileExtension: "mp3"
+        )
+        XCTAssertEqual(GoogleDriveService.uploadFileName(for: alreadyHasExtension), "Demo.mp3")
+    }
+
+    @MainActor
+    func testUploadLocalTracksConvertsToOfflineDriveTrackWithoutDuplicates() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-local-upload-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let sampleAudio = tempRoot.appendingPathComponent("Morning Breeze.mp3")
+        let audioPayload = Data([0x49, 0x44, 0x33, 0x03, 0x00, 0x01, 0x02, 0x03])
+        try audioPayload.write(to: sampleAudio)
+
+        let library = LocalMusicLibraryService(baseDirectory: tempRoot)
+        let importSummary = await library.importFiles(from: [sampleAudio])
+        XCTAssertEqual(importSummary.importedCount, 1)
+        var localTrack = try XCTUnwrap(library.tracks.first)
+
+        // Attach artwork and rich metadata to confirm both survive promotion.
+        let artworkDir = tempRoot.appendingPathComponent("Artwork", isDirectory: true)
+        try FileManager.default.createDirectory(at: artworkDir, withIntermediateDirectories: true)
+        let localArtworkRelPath = "Artwork/\(localTrack.id).jpg"
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: tempRoot.appendingPathComponent(localArtworkRelPath))
+        let originalDate = Date(timeIntervalSince1970: 1_750_000_000)
+        localTrack.artist = "Alice"
+        localTrack.album = "Roadtrip"
+        localTrack.duration = 215
+        localTrack.artworkRelativePath = localArtworkRelPath
+        localTrack.dateAdded = originalDate
+        library.updateTrackMetadata(localTrack)
+
+        XCTAssertEqual(library.localUploadableTracks.count, 1)
+
+        var queue = PlaybackQueue()
+        queue.setQueue([localTrack], startingAt: localTrack.id)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        var capturedUploadMetadataName: String?
+        var capturedUploadParentID: String?
+        var didPUTAudioBytes = false
+
+        MockDriveURLProtocol.handler = { request in
+            let url = request.url!
+            let path = url.path
+            let method = request.httpMethod ?? "GET"
+            let query = url.query ?? ""
+
+            if method == "GET", path == "/drive/v3/files" {
+                if query.contains("Local%20Uploads") || query.contains("Local+Uploads") || query.contains("Local Uploads") {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"files":[{"id":"local-uploads-folder-1","name":"Local Uploads"}]}"#.utf8)
+                    )
+                }
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"files":[{"id":"ffmini-root-folder-1","name":"FFmini Music"}]}"#.utf8)
+                )
+            }
+
+            if method == "POST", path == "/upload/drive/v3/files" {
+                let body = Self.readRequestBody(request)
+                if let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    capturedUploadMetadataName = json["name"] as? String
+                    capturedUploadParentID = (json["parents"] as? [String])?.first
+                }
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Location": "https://www.googleapis.com/upload/drive/v3/files?upload_id=session-1"]
+                )!
+                return (response, Data())
+            }
+
+            if method == "PUT", path == "/upload/drive/v3/files" {
+                didPUTAudioBytes = true
+                let uploadedJSON = """
+                {"id":"drive-uploaded-1","name":"Alice - Morning Breeze.mp3","mimeType":"audio/mpeg","size":"\(audioPayload.count)","modifiedTime":"2027-01-01T12:00:00Z","fileExtension":"mp3"}
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(uploadedJSON.utf8)
+                )
+            }
+
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let drive = GoogleDriveService(
+            cacheDirectory: tempRoot.appendingPathComponent("Cache", isDirectory: true),
+            documentsDirectory: tempRoot,
+            libraryService: library,
+            session: mockSession,
+            accessTokenProvider: { "mock-access-token" }
+        )
+
+        var progressUpdates: [GoogleDriveService.LocalUploadProgress] = []
+        let result = try await drive.uploadLocalTracks(
+            [localTrack],
+            onTrackConverted: { conversion in
+                queue.replaceTrack(id: conversion.originalLocalTrackID, with: conversion.convertedTrack)
+            },
+            onProgress: { progress in
+                progressUpdates.append(progress)
+            }
+        )
+
+        XCTAssertFalse(result.wasCancelled)
+        XCTAssertTrue(result.failed.isEmpty)
+        XCTAssertEqual(result.converted.count, 1)
+        XCTAssertEqual(result.folderID, "local-uploads-folder-1")
+        XCTAssertEqual(capturedUploadMetadataName, "Alice - Morning Breeze.mp3")
+        XCTAssertEqual(capturedUploadParentID, "local-uploads-folder-1")
+        XCTAssertTrue(didPUTAudioBytes)
+        XCTAssertFalse(progressUpdates.isEmpty)
+
+        // Old local file & entry should be cleaned up; no uploadable local tracks left.
+        XCTAssertTrue(library.localUploadableTracks.isEmpty)
+        if let oldRel = localTrack.localRelativePath {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: tempRoot.appendingPathComponent(oldRel).path))
+        }
+
+        // Combined catalog should have exactly 1 track (no duplicates) with preserved metadata and offline Drive file.
+        let combined = LibraryTrackCatalog.combinedTracks(
+            localTracks: library.tracks,
+            driveAlbums: drive.driveAlbums,
+            deletedTrackIDs: library.deletedTrackIDs,
+            offlinePathProvider: { drive.offlineRelativePath(forFileID: $0) }
+        )
+        XCTAssertEqual(combined.count, 1)
+        let promoted = try XCTUnwrap(combined.first)
+        XCTAssertEqual(promoted.id, "gdrive-drive-uploaded-1")
+        XCTAssertEqual(promoted.source, .googleDrive)
+        XCTAssertEqual(promoted.driveFileId, "drive-uploaded-1")
+        XCTAssertEqual(promoted.title, "Morning Breeze")
+        XCTAssertEqual(promoted.artist, "Alice")
+        XCTAssertEqual(promoted.album, "Roadtrip")
+        XCTAssertEqual(promoted.duration, 215)
+        XCTAssertEqual(promoted.dateAdded, originalDate)
+        XCTAssertEqual(promoted.localRelativePath, "DriveOffline/drive-uploaded-1.mp3")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempRoot.appendingPathComponent("DriveOffline/drive-uploaded-1.mp3").path))
+        XCTAssertNotNil(promoted.artworkRelativePath)
+        if let artPath = promoted.artworkRelativePath {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: tempRoot.appendingPathComponent(artPath).path))
+        }
+
+        // Drive album is created under the real folder ID so refresh & Share Music work immediately.
+        XCTAssertEqual(drive.driveAlbums.count, 1)
+        XCTAssertEqual(drive.driveAlbums.first?.id, "local-uploads-folder-1")
+        XCTAssertEqual(drive.driveAlbums.first?.name, "Local Uploads")
+        XCTAssertEqual(drive.driveAlbums.first?.items.map(\.id), ["drive-uploaded-1"])
+
+        // Playback queue replacement preserved the active track seamlessly.
+        XCTAssertEqual(queue.currentTrack?.id, "gdrive-drive-uploaded-1")
+        XCTAssertEqual(queue.currentTrack?.source, .googleDrive)
+    }
+
+    @MainActor
+    func testUploadLocalTracksReportsQuotaExceededWithoutRemovingLocalFile() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-local-upload-quota-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let sampleAudio = tempRoot.appendingPathComponent("Heavy.flac")
+        try Data([0x66, 0x4C, 0x61, 0x43, 0x00, 0x01]).write(to: sampleAudio)
+
+        let library = LocalMusicLibraryService(baseDirectory: tempRoot)
+        _ = await library.importFiles(from: [sampleAudio])
+        let localTrack = try XCTUnwrap(library.tracks.first)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        MockDriveURLProtocol.handler = { request in
+            let url = request.url!
+            let path = url.path
+            let method = request.httpMethod ?? "GET"
+
+            if method == "GET", path == "/drive/v3/files" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"files":[{"id":"folder-1","name":"FFmini Music"}]}"#.utf8)
+                )
+            }
+
+            if method == "POST", path == "/upload/drive/v3/files" {
+                let quotaBody = """
+                {"error":{"code":403,"message":"The user's Drive storage quota has been exceeded.","errors":[{"reason":"storageQuotaExceeded","message":"The user's Drive storage quota has been exceeded."}]}}
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!,
+                    Data(quotaBody.utf8)
+                )
+            }
+
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let drive = GoogleDriveService(
+            cacheDirectory: tempRoot.appendingPathComponent("Cache", isDirectory: true),
+            documentsDirectory: tempRoot,
+            libraryService: library,
+            session: mockSession,
+            accessTokenProvider: { "mock-access-token" }
+        )
+
+        let result = try await drive.uploadLocalTracks([localTrack], onProgress: { _ in })
+        XCTAssertTrue(result.converted.isEmpty)
+        XCTAssertEqual(result.failed.count, 1)
+        XCTAssertTrue(result.failed[0].reason.localizedCaseInsensitiveContains("storage is full"))
+        // Original local track must remain untouched after failure.
+        XCTAssertEqual(library.localUploadableTracks.count, 1)
+        XCTAssertEqual(library.tracks.first?.id, localTrack.id)
+    }
+
     // MARK: - Mock Drive Batch Helper
 
     private static func readRequestBody(_ request: URLRequest) -> Data {

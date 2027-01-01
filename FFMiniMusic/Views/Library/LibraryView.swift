@@ -47,6 +47,11 @@ struct LibraryView: View {
         let searchQuery: String?
     }
 
+    private struct LocalUploadPresentation: Identifiable {
+        let id = UUID()
+        let preselectedTrackIDs: Set<String>?
+    }
+
     private struct CatalogRebuildTrigger: Equatable {
         let libraryRevision: Int
         let driveRevision: Int
@@ -66,6 +71,7 @@ struct LibraryView: View {
     @State private var catalogSnapshot = LibraryCatalogSnapshot.empty
     @State private var isShowingFileImporter = false
     @State private var drivePickerPresentation: DrivePickerPresentation?
+    @State private var localUploadPresentation: LocalUploadPresentation?
     @State private var isSelectingForDownload = false
     @State private var selectedDownloadTrackIDs: Set<String> = []
     @State private var isBatchDownloading = false
@@ -201,6 +207,18 @@ struct LibraryView: View {
                         skippedDuplicateCount: skippedDuplicates
                     )
                     handleNewlyAddedTracks(ids: addedIDs, toastText: message)
+                }
+            }
+            .sheet(item: $localUploadPresentation) { presentation in
+                NavigationStack {
+                    UploadLocalMusicView(
+                        preselectedTrackIDs: presentation.preselectedTrackIDs,
+                        isPresentedModally: true
+                    ) { uploadedCount in
+                        rebuildCatalogSnapshot()
+                        let songWord = uploadedCount == 1 ? "song" : "songs"
+                        showToast("Uploaded \(uploadedCount) \(songWord) to Google Drive")
+                    }
                 }
             }
             .alert(alertTitle, isPresented: Binding(
@@ -556,6 +574,9 @@ struct LibraryView: View {
                             onToggleDownloadSelection: {
                                 toggleTrackSelection(track.id)
                             },
+                            onUploadToDrive: {
+                                openLocalUploadSheet(preselectedTrackIDs: [track.id])
+                            },
                             onDelete: {
                                 moveTrackToDeleted(track)
                             }
@@ -599,7 +620,7 @@ struct LibraryView: View {
     }
 
     private var activeFilterBanner: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: selectedFilter.systemImage)
                 Text(selectedFilter.rawValue)
@@ -608,6 +629,30 @@ struct LibraryView: View {
             .foregroundStyle(.primary)
 
             Spacer()
+
+            if selectedFilter == .local, (catalogSnapshot.filterCounts[.local] ?? 0) > 0 {
+                Button {
+                    let visibleLocalIDs = Set(
+                        filteredTracks
+                            .filter { $0.source == .localFile && $0.hasLocalFileOnDisk }
+                            .map(\.id)
+                    )
+                    openLocalUploadSheet(preselectedTrackIDs: visibleLocalIDs.isEmpty ? nil : visibleLocalIDs)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "icloud.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                        Text("Upload")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Upload Local Files to Google Drive")
+            }
 
             Button {
                 withAnimation(.snappy) {
@@ -807,6 +852,10 @@ struct LibraryView: View {
         )
     }
 
+    private func openLocalUploadSheet(preselectedTrackIDs: Set<String>?) {
+        localUploadPresentation = LocalUploadPresentation(preselectedTrackIDs: preselectedTrackIDs)
+    }
+
     private func enterDownloadSelectionMode() {
         selectedDownloadTrackIDs = []
         withAnimation(.snappy) {
@@ -986,6 +1035,7 @@ private struct LibraryTrackRowCell: View {
     let isNewlyAddedHighlighted: Bool
     let onPlay: () -> Void
     let onToggleDownloadSelection: () -> Void
+    let onUploadToDrive: () -> Void
     let onDelete: () -> Void
 
     @Environment(AudioPlayerService.self) private var player
@@ -1002,6 +1052,7 @@ private struct LibraryTrackRowCell: View {
         let isOfflineAvailable = isOfflineDownloaded || isCached
         let isDownloadableDrive = track.source == .googleDrive && !isOfflineAvailable
         let downloadProgress = driveFileId.flatMap { driveService.activeDownloads[$0] }
+        let canUploadToDrive = !isSelectingForDownload && track.source == .localFile && track.hasLocalFileOnDisk
 
         Button {
             if isSelectingForDownload {
@@ -1033,6 +1084,23 @@ private struct LibraryTrackRowCell: View {
         .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
+        .contextMenu {
+            if canUploadToDrive {
+                Button {
+                    onUploadToDrive()
+                } label: {
+                    Label("Upload to Google Drive", systemImage: "icloud.and.arrow.up")
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    onDelete()
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+        }
         .swipeActions(edge: .trailing, allowsFullSwipe: !isSelectingForDownload) {
             if !isSelectingForDownload {
                 Button(role: .destructive) {
