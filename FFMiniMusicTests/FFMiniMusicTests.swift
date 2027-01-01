@@ -2438,6 +2438,227 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertTrue(library.deletedTracks.isEmpty)
         XCTAssertEqual(Set(library.tracks.map(\.id)), Set(["local-a", "local-b"]))
     }
+
+    // MARK: - Music Sharing Tests
+
+    func testShareLinkParserExtractsHashFromUniversalLinksAndCustomScheme() {
+        let validHash = "k9xP2mV8qR4tL7wN3zB6cF"
+
+        XCTAssertEqual(
+            ShareLinkParser.extractHashID(from: URL(string: "https://music.ffmini.com/s/\(validHash)")!),
+            validHash
+        )
+        XCTAssertEqual(
+            ShareLinkParser.extractHashID(from: URL(string: "https://music.ffmini.com/s/\(validHash)/?utm=test")!),
+            validHash
+        )
+        XCTAssertEqual(
+            ShareLinkParser.extractHashID(from: URL(string: "ffminimusic://share/\(validHash)")!),
+            validHash
+        )
+        XCTAssertEqual(
+            ShareLinkParser.extractHashID(from: URL(string: "ffminimusic://s/\(validHash)")!),
+            validHash
+        )
+
+        // Reject invalid hosts, paths, and short/unsafe hash IDs
+        XCTAssertNil(ShareLinkParser.extractHashID(from: URL(string: "https://evil.example.com/s/\(validHash)")!))
+        XCTAssertNil(ShareLinkParser.extractHashID(from: URL(string: "https://music.ffmini.com/privacy")!))
+        XCTAssertNil(ShareLinkParser.extractHashID(from: URL(string: "https://music.ffmini.com/s/short")!))
+        XCTAssertNil(ShareLinkParser.extractHashID(from: URL(string: "ffminimusic://other/\(validHash)")!))
+    }
+
+    func testPublicDriveDownloadHelperBuildsDirectURLAndParsesVirusScanForm() {
+        let url = PublicDriveDownloadHelper.directDownloadURL(fileId: "1AbCdEfGhIjKlMnOp")
+        XCTAssertEqual(
+            url?.absoluteString,
+            "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOp&export=download&confirm=t"
+        )
+
+        XCTAssertTrue(
+            PublicDriveDownloadHelper.isLikelyHTMLResponse(
+                contentType: "text/html; charset=utf-8",
+                prefixBytes: Data()
+            )
+        )
+        XCTAssertTrue(
+            PublicDriveDownloadHelper.isLikelyHTMLResponse(
+                contentType: "application/octet-stream",
+                prefixBytes: Data("<!DOCTYPE html><html></html>".utf8)
+            )
+        )
+        XCTAssertFalse(
+            PublicDriveDownloadHelper.isLikelyHTMLResponse(
+                contentType: "audio/mpeg",
+                prefixBytes: Data([0x49, 0x44, 0x33, 0x04])
+            )
+        )
+
+        let html = """
+        <html><body>
+        <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+          <input type="hidden" name="id" value="1LargeFlacFileID">
+          <input type="hidden" name="export" value="download">
+          <input type="hidden" name="confirm" value="t">
+          <input type="hidden" name="uuid" value="abc-123-uuid">
+        </form>
+        </body></html>
+        """
+        let confirmURL = PublicDriveDownloadHelper.extractVirusScanConfirmationURL(from: html)
+        XCTAssertNotNil(confirmURL)
+        let components = URLComponents(url: confirmURL!, resolvingAgainstBaseURL: false)
+        let query = Dictionary(uniqueKeysWithValues: (components?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(query["id"], "1LargeFlacFileID")
+        XCTAssertEqual(query["confirm"], "t")
+        XCTAssertEqual(query["uuid"], "abc-123-uuid")
+    }
+
+    func testSharedMusicManifestRoundTripAndUploadFilenameResolution() throws {
+        let item = DriveItem(
+            id: "drive-file-123",
+            name: "01 Sunset.flac",
+            mimeType: "audio/flac",
+            size: 18_500_000,
+            modifiedTime: nil,
+            fileExtension: "flac"
+        )
+        let sharedTrack = SharedTrackItem(from: item, madePublicByApp: true)
+        let manifest = SharedMusicManifest(name: "Weekend Mix", tracks: [sharedTrack])
+
+        let encoded = try MusicShareService.encodeManifest(manifest)
+        let decoded = MusicShareService.decodeManifest(from: encoded)
+
+        XCTAssertEqual(decoded?.name, "Weekend Mix")
+        XCTAssertEqual(decoded?.tracks.count, 1)
+        XCTAssertEqual(decoded?.tracks.first?.id, "drive-file-123")
+        XCTAssertEqual(decoded?.tracks.first?.madePublicByApp, true)
+        XCTAssertEqual(decoded?.totalSizeBytes, 18_500_000)
+
+        let noExtTrack = SharedTrackItem(
+            id: "f2",
+            name: "Demo Track",
+            title: "Demo Track",
+            mimeType: "audio/mpeg",
+            size: 1024,
+            fileExtension: "mp3"
+        )
+        XCTAssertEqual(MusicShareService.resolvedUploadFilename(for: noExtTrack), "Demo Track.mp3")
+    }
+
+    @MainActor
+    func testMusicShareServiceSaveAndStopSharingPreservesPreexistingPublicFiles() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ffmini-share-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        var deletedPermissionFileIDs: [String] = []
+        var createdPermissionFileIDs: [String] = []
+        var deletedBackendShare = false
+        var deletedManifestFileID: String?
+
+        MockDriveURLProtocol.handler = { request in
+            let url = request.url!
+            let path = url.path
+            let method = request.httpMethod ?? "GET"
+
+            // Permissions list check: track-already-public already has `anyone`, track-private does not.
+            if method == "GET", path.hasSuffix("/permissions") {
+                let isAlreadyPublic = path.contains("track-already-public")
+                let body = isAlreadyPublic
+                    ? #"{"permissions":[{"id":"anyoneWithLink","type":"anyone","role":"reader"}]}"#
+                    : #"{"permissions":[{"id":"owner","type":"user","role":"owner"}]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+
+            if method == "POST", path.hasSuffix("/permissions") {
+                let parts = path.split(separator: "/")
+                if parts.count >= 2 {
+                    createdPermissionFileIDs.append(String(parts[parts.count - 2]))
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"id":"anyoneWithLink"}"#.utf8))
+            }
+
+            if method == "DELETE", path.hasSuffix("/permissions/anyoneWithLink") {
+                let parts = path.split(separator: "/")
+                if parts.count >= 3 {
+                    deletedPermissionFileIDs.append(String(parts[parts.count - 3]))
+                }
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+
+            // Folder lookup / creation
+            if method == "GET", path == "/drive/v3/files" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"files":[{"id":"share-folder-1","name":"FFmini Music Shares"}]}"#.utf8))
+            }
+
+            // Multipart manifest upload
+            if method == "POST", path == "/upload/drive/v3/files" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"id":"manifest-file-999"}"#.utf8))
+            }
+
+            // Delete manifest file
+            if method == "DELETE", path == "/drive/v3/files/manifest-file-999" {
+                deletedManifestFileID = "manifest-file-999"
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+
+            // Backend PUT /api/share
+            if method == "PUT", path == "/api/share" {
+                let response = """
+                {"share":{"hashId":"hash1234567890ab","shareUrl":"https://music.ffmini.com/s/hash1234567890ab","name":"Morning Commute","manifestFileId":"manifest-file-999","trackCount":2,"createdAt":"2027-01-01T00:00:00Z","updatedAt":"2027-01-01T00:00:00Z"}}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(response.utf8))
+            }
+
+            // Backend DELETE /api/share
+            if method == "DELETE", path == "/api/share" {
+                deletedBackendShare = true
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"deleted":true}"#.utf8))
+            }
+
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let auth = GoogleAuthService(config: AppConfig(googleClientID: "", googleReversedClientID: nil))
+        let drive = GoogleDriveService(
+            cacheDirectory: tempRoot.appendingPathComponent("Cache", isDirectory: true),
+            documentsDirectory: tempRoot,
+            session: mockSession,
+            accessTokenProvider: { "mock-access-token" }
+        )
+        let shareService = MusicShareService(
+            authService: auth,
+            driveService: drive,
+            session: mockSession,
+            documentsDirectory: tempRoot,
+            idTokenProvider: { "mock-id-token" }
+        )
+
+        let tracks = [
+            DriveItem(id: "track-private", name: "Private.mp3", mimeType: "audio/mpeg", size: 3000, modifiedTime: nil, fileExtension: "mp3"),
+            DriveItem(id: "track-already-public", name: "Public.mp3", mimeType: "audio/mpeg", size: 4000, modifiedTime: nil, fileExtension: "mp3")
+        ]
+
+        let record = try await shareService.saveShare(name: "Morning Commute", selectedItems: tracks)
+        XCTAssertEqual(record.hashId, "hash1234567890ab")
+        XCTAssertTrue(shareService.isSharingActive)
+        XCTAssertEqual(shareService.activeSharedTrackCount, 2)
+        XCTAssertTrue(createdPermissionFileIDs.contains("track-private"))
+        XCTAssertFalse(createdPermissionFileIDs.contains("track-already-public"))
+        XCTAssertTrue(createdPermissionFileIDs.contains("manifest-file-999"))
+
+        try await shareService.stopSharing()
+        XCTAssertTrue(deletedBackendShare)
+        XCTAssertEqual(deletedManifestFileID, "manifest-file-999")
+        XCTAssertEqual(deletedPermissionFileIDs, ["track-private"])
+        XCTAssertFalse(shareService.isSharingActive)
+    }
 }
 
 @MainActor

@@ -5,6 +5,7 @@ struct SettingsView: View {
     @Environment(GoogleDriveService.self) private var driveService
     @Environment(LocalMusicLibraryService.self) private var library
     @Environment(AudioPlayerService.self) private var player
+    @Environment(MusicShareService.self) private var shareService
 
     @State private var usedCacheSize: Int64 = 0
     @State private var availableStorageBytes: Int64?
@@ -59,6 +60,14 @@ struct SettingsView: View {
         ).count
     }
 
+    private var shareStatusText: String {
+        guard shareService.isSharingActive else {
+            return "Off"
+        }
+        let count = shareService.activeSharedTrackCount
+        return "\(count) \(count == 1 ? "track" : "tracks")"
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -89,6 +98,17 @@ struct SettingsView: View {
                             Text("Manage Tracks")
                             Spacer()
                             Text("\(activeTracksCount)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
+                        ShareMusicView()
+                    } label: {
+                        HStack {
+                            Text("Share Music")
+                            Spacer()
+                            Text(shareStatusText)
                                 .foregroundStyle(.secondary)
                         }
                     }

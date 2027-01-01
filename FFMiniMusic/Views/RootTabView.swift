@@ -22,11 +22,13 @@ extension EnvironmentValues {
 
 struct RootTabView: View {
     @Environment(AudioPlayerService.self) private var player
+    @Environment(MusicShareService.self) private var shareService
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab: AppTab = .library
 
     var body: some View {
         @Bindable var bindablePlayer = player
+        @Bindable var bindableShare = shareService
 
         TabView(selection: $selectedTab) {
             LibraryView()
@@ -50,6 +52,10 @@ struct RootTabView: View {
         }
         .sheet(isPresented: $bindablePlayer.isPresentingNowPlaying) {
             NowPlayingView()
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $bindableShare.incomingShare) { request in
+            IncomingShareSheetView(hashId: request.hashId)
                 .presentationDragIndicator(.visible)
         }
     }

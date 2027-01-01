@@ -1,4 +1,7 @@
 User-agent: *
 Allow: /
+Disallow: /s/
+Disallow: /api/
 
 Sitemap: https://music.ffmini.com/sitemap.xml
+

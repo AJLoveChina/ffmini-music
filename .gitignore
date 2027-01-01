@@ -34,3 +34,5 @@ GoogleService-Info.plist
 # Cloudflare website build/dev artifacts
 website/node_modules/
 website/.wrangler/
+website/wrangler.local.jsonc
+

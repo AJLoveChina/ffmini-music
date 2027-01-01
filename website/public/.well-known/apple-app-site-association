@@ -1,0 +1,17 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": [
+          "X3ZY6UN6U6.com.ffmini.music"
+        ],
+        "components": [
+          {
+            "/": "/s/*",
+            "comment": "Matches FFmini Music shared playlist links"
+          }
+        ]
+      }
+    ]
+  }
+}

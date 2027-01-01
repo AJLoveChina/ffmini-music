@@ -1712,6 +1712,487 @@ final class GoogleDriveService: DriveAudioResolving {
         excludeFromBackup(destinationURL)
     }
 
+    // MARK: - Music Sharing, Upload & Public Download (drive.file)
+
+    private static let driveUploadFilesEndpoint = "https://www.googleapis.com/upload/drive/v3/files"
+
+    private struct DrivePermissionListResponse: Decodable {
+        struct Entry: Decodable {
+            let id: String?
+            let type: String?
+            let role: String?
+        }
+        let permissions: [Entry]?
+    }
+
+    /// Returns `true` if the Drive file already has an `"anyone"` (public link) permission.
+    func isFilePubliclyShared(fileId: String) async throws -> Bool {
+        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)/permissions") else {
+            throw DriveError.invalidRequestURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "fields", value: "permissions(id,type,role)"),
+            URLQueryItem(name: "supportsAllDrives", value: "true")
+        ]
+        guard let url = components.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        let data = try await performAuthorizedDataRequest(url: url)
+        let response = try JSONDecoder().decode(DrivePermissionListResponse.self, from: data)
+        return (response.permissions ?? []).contains { $0.type?.lowercased() == "anyone" }
+    }
+
+    /// Ensures the file is readable by anyone with the unlisted link (`allowFileDiscovery: false`).
+    /// Returns `true` if FFmini Music added the permission, or `false` if it was already publicly shared.
+    @discardableResult
+    func ensurePublicReadPermission(fileId: String) async throws -> Bool {
+        if (try? await isFilePubliclyShared(fileId: fileId)) == true {
+            return false
+        }
+
+        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)/permissions") else {
+            throw DriveError.invalidRequestURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "supportsAllDrives", value: "true")
+        ]
+        guard let url = components.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        let payload: [String: Any] = [
+            "type": "anyone",
+            "role": "reader",
+            "allowFileDiscovery": false
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        _ = try await performAuthorizedMutation(url: url, method: "POST", body: body, contentType: "application/json")
+        return true
+    }
+
+    /// Removes the `"anyoneWithLink"` public permission from a Drive file. Treats `404` as already private.
+    func removePublicReadPermission(fileId: String) async throws {
+        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)/permissions/anyoneWithLink") else {
+            throw DriveError.invalidRequestURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "supportsAllDrives", value: "true")
+        ]
+        guard let url = components.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        do {
+            _ = try await performAuthorizedMutation(url: url, method: "DELETE")
+        } catch let DriveError.apiError(statusCode, _) where statusCode == 404 {
+            return
+        }
+    }
+
+    /// Finds an app-created folder by exact name under `parentFolderId` (default `"root"`), or creates it.
+    func findOrCreateAppFolder(named folderName: String, parentFolderId: String = "root") async throws -> String {
+        let trimmed = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmed.isEmpty ? "FFmini Music" : trimmed
+
+        guard var queryComponents = URLComponents(string: Self.driveFilesEndpoint) else {
+            throw DriveError.invalidRequestURL
+        }
+        let safeName = DriveQueryBuilder.escapeQueryValue(resolvedName)
+        let safeParent = DriveQueryBuilder.escapeQueryValue(parentFolderId)
+        queryComponents.queryItems = [
+            URLQueryItem(
+                name: "q",
+                value: "mimeType = '\(DriveItem.folderMimeType)' and name = '\(safeName)' and '\(safeParent)' in parents and trashed = false"
+            ),
+            URLQueryItem(name: "fields", value: "files(id,name)"),
+            URLQueryItem(name: "pageSize", value: "1"),
+            URLQueryItem(name: "spaces", value: "drive")
+        ]
+
+        if let queryURL = queryComponents.url,
+           let listData = try? await performAuthorizedDataRequest(url: queryURL),
+           let list = try? JSONDecoder().decode(DriveFileListResponse.self, from: listData),
+           let existingID = list.files?.first?.id,
+           !existingID.isEmpty {
+            return existingID
+        }
+
+        guard var createComponents = URLComponents(string: Self.driveFilesEndpoint) else {
+            throw DriveError.invalidRequestURL
+        }
+        createComponents.queryItems = [URLQueryItem(name: "fields", value: "id")]
+        guard let createURL = createComponents.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        var metadata: [String: Any] = [
+            "name": resolvedName,
+            "mimeType": DriveItem.folderMimeType
+        ]
+        if parentFolderId != "root" {
+            metadata["parents"] = [parentFolderId]
+        }
+        let body = try JSONSerialization.data(withJSONObject: metadata)
+        let createdData = try await performAuthorizedMutation(
+            url: createURL,
+            method: "POST",
+            body: body,
+            contentType: "application/json"
+        )
+        let created = try JSONDecoder().decode(DriveFileListResponse.RawFile.self, from: createdData)
+        guard let folderID = created.id, !folderID.isEmpty else {
+            throw DriveError.invalidResponse
+        }
+        return folderID
+    }
+
+    /// Creates or updates a small JSON file (such as `share.json`) in the user's Google Drive.
+    func uploadJSONFile(
+        data jsonData: Data,
+        fileName: String,
+        folderId: String,
+        existingFileId: String? = nil
+    ) async throws -> String {
+        if let existingFileId, !existingFileId.isEmpty {
+            let encodedID = existingFileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? existingFileId
+            if var patchComponents = URLComponents(string: "\(Self.driveUploadFilesEndpoint)/\(encodedID)") {
+                patchComponents.queryItems = [
+                    URLQueryItem(name: "uploadType", value: "media"),
+                    URLQueryItem(name: "fields", value: "id")
+                ]
+                if let patchURL = patchComponents.url {
+                    do {
+                        let responseData = try await performAuthorizedMutation(
+                            url: patchURL,
+                            method: "PATCH",
+                            body: jsonData,
+                            contentType: "application/json; charset=utf-8"
+                        )
+                        let updated = try JSONDecoder().decode(DriveFileListResponse.RawFile.self, from: responseData)
+                        if let updatedID = updated.id, !updatedID.isEmpty {
+                            return updatedID
+                        }
+                        return existingFileId
+                    } catch let DriveError.apiError(statusCode, _) where statusCode == 404 {
+                        // File was deleted manually in Drive; fall through to recreate it.
+                    }
+                }
+            }
+        }
+
+        guard var createComponents = URLComponents(string: Self.driveUploadFilesEndpoint) else {
+            throw DriveError.invalidRequestURL
+        }
+        createComponents.queryItems = [
+            URLQueryItem(name: "uploadType", value: "multipart"),
+            URLQueryItem(name: "fields", value: "id")
+        ]
+        guard let createURL = createComponents.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        let boundary = "ffmini-\(UUID().uuidString)"
+        let metadata: [String: Any] = [
+            "name": fileName,
+            "mimeType": "application/json",
+            "parents": [folderId]
+        ]
+        let metadataData = try JSONSerialization.data(withJSONObject: metadata)
+
+        var multipart = Data()
+        multipart.append(Data("--\(boundary)\r\n".utf8))
+        multipart.append(Data("Content-Type: application/json; charset=UTF-8\r\n\r\n".utf8))
+        multipart.append(metadataData)
+        multipart.append(Data("\r\n--\(boundary)\r\n".utf8))
+        multipart.append(Data("Content-Type: application/json; charset=UTF-8\r\n\r\n".utf8))
+        multipart.append(jsonData)
+        multipart.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        let responseData = try await performAuthorizedMutation(
+            url: createURL,
+            method: "POST",
+            body: multipart,
+            contentType: "multipart/related; boundary=\(boundary)"
+        )
+        let created = try JSONDecoder().decode(DriveFileListResponse.RawFile.self, from: responseData)
+        guard let fileID = created.id, !fileID.isEmpty else {
+            throw DriveError.invalidResponse
+        }
+        return fileID
+    }
+
+    /// Reads an authorized file's raw content (such as the user's own `share.json`) via Drive API.
+    func downloadAuthorizedFileData(fileId: String) async throws -> Data {
+        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)") else {
+            throw DriveError.invalidRequestURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "alt", value: "media"),
+            URLQueryItem(name: "supportsAllDrives", value: "true")
+        ]
+        guard let url = components.url else {
+            throw DriveError.invalidRequestURL
+        }
+        return try await performAuthorizedDataRequest(url: url)
+    }
+
+    /// Permanently deletes an app-created file (such as `share.json`) from Google Drive. Treats `404` as success.
+    func deleteDriveFile(fileId: String) async throws {
+        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        guard let url = URL(string: "\(Self.driveFilesEndpoint)/\(encodedID)") else {
+            throw DriveError.invalidRequestURL
+        }
+        do {
+            _ = try await performAuthorizedMutation(url: url, method: "DELETE")
+        } catch let DriveError.apiError(statusCode, _) where statusCode == 404 {
+            return
+        }
+    }
+
+    /// Uploads a local audio file into the signed-in user's Google Drive using resumable upload
+    /// so the app owns permanent `drive.file` access to the uploaded copy.
+    func uploadAudioFile(
+        localFileURL: URL,
+        fileName: String,
+        mimeType: String,
+        folderId: String
+    ) async throws -> DriveItem {
+        let fileSize = (try? fileManager.attributesOfItem(atPath: localFileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let resolvedMimeType = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "audio/mpeg"
+            : mimeType
+
+        guard var initComponents = URLComponents(string: Self.driveUploadFilesEndpoint) else {
+            throw DriveError.invalidRequestURL
+        }
+        initComponents.queryItems = [
+            URLQueryItem(name: "uploadType", value: "resumable"),
+            URLQueryItem(name: "fields", value: "id,name,mimeType,size,modifiedTime,fileExtension")
+        ]
+        guard let initURL = initComponents.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        let token = try await validAccessToken()
+        let metadata: [String: Any] = [
+            "name": fileName,
+            "mimeType": resolvedMimeType,
+            "parents": [folderId]
+        ]
+        let metadataData = try JSONSerialization.data(withJSONObject: metadata)
+
+        var initRequest = URLRequest(url: initURL)
+        initRequest.httpMethod = "POST"
+        initRequest.timeoutInterval = 60
+        initRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        initRequest.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        initRequest.setValue(resolvedMimeType, forHTTPHeaderField: "X-Upload-Content-Type")
+        if fileSize > 0 {
+            initRequest.setValue("\(fileSize)", forHTTPHeaderField: "X-Upload-Content-Length")
+        }
+        initRequest.httpBody = metadataData
+
+        let (initData, initResponse) = try await session.data(for: initRequest)
+        guard let initHTTP = initResponse as? HTTPURLResponse else {
+            throw DriveError.invalidResponse
+        }
+        guard (200...299).contains(initHTTP.statusCode),
+              let location = initHTTP.value(forHTTPHeaderField: "Location"),
+              let uploadURL = URL(string: location) else {
+            throw Self.parseAPIError(statusCode: initHTTP.statusCode, data: initData)
+        }
+
+        var uploadRequest = URLRequest(url: uploadURL)
+        uploadRequest.httpMethod = "PUT"
+        uploadRequest.timeoutInterval = 300
+        uploadRequest.setValue(resolvedMimeType, forHTTPHeaderField: "Content-Type")
+        if fileSize > 0 {
+            uploadRequest.setValue("\(fileSize)", forHTTPHeaderField: "Content-Length")
+        }
+
+        let (uploadData, uploadResponse) = try await session.upload(for: uploadRequest, fromFile: localFileURL)
+        guard let uploadHTTP = uploadResponse as? HTTPURLResponse else {
+            throw DriveError.invalidResponse
+        }
+        guard (200...299).contains(uploadHTTP.statusCode) else {
+            throw Self.parseAPIError(statusCode: uploadHTTP.statusCode, data: uploadData)
+        }
+
+        let rawFile = try JSONDecoder().decode(DriveFileListResponse.RawFile.self, from: uploadData)
+        guard let driveItem = rawFile.toDriveItem() else {
+            throw DriveError.invalidResponse
+        }
+        return driveItem
+    }
+
+    /// Downloads small publicly shared data (such as `share.json`) directly from Google Drive without an API key.
+    func downloadPublicDriveData(fileId: String) async throws -> Data {
+        guard let url = PublicDriveDownloadHelper.directDownloadURL(fileId: fileId) else {
+            throw DriveError.missingFileID
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 30
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw DriveError.invalidResponse
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw DriveError.apiError(
+                statusCode: http.statusCode,
+                message: "Shared track list is no longer accessible on Google Drive."
+            )
+        }
+        if PublicDriveDownloadHelper.isLikelyHTMLResponse(contentType: http.value(forHTTPHeaderField: "Content-Type"), prefixBytes: data) {
+            throw DriveError.apiError(
+                statusCode: 403,
+                message: "Shared track list is private or temporarily unavailable on Google Drive."
+            )
+        }
+        return data
+    }
+
+    /// Downloads a publicly shared Google Drive audio file without an API key into a temporary local URL.
+    /// Automatically follows Google Drive's large-file (>100 MB) confirmation form if encountered.
+    func downloadPublicDriveFile(
+        fileId: String,
+        expectedSize: Int64?,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        guard let initialURL = PublicDriveDownloadHelper.directDownloadURL(fileId: fileId) else {
+            throw DriveError.missingFileID
+        }
+        return try await performPublicDriveFileDownload(
+            url: initialURL,
+            expectedSize: expectedSize,
+            onProgress: onProgress,
+            allowConfirmationRetry: true
+        )
+    }
+
+    private func performPublicDriveFileDownload(
+        url: URL,
+        expectedSize: Int64?,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        allowConfirmationRetry: Bool
+    ) async throws -> URL {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 180
+
+        let delegate = DownloadProgressDelegate(expectedSize: expectedSize, onProgress: onProgress)
+        defer { delegate.invalidate() }
+
+        let (downloadedTempURL, response) = try await session.download(for: request, delegate: delegate)
+        guard let http = response as? HTTPURLResponse else {
+            try? fileManager.removeItem(at: downloadedTempURL)
+            throw DriveError.invalidResponse
+        }
+        guard (200...299).contains(http.statusCode) else {
+            try? fileManager.removeItem(at: downloadedTempURL)
+            throw DriveError.apiError(
+                statusCode: http.statusCode,
+                message: "Could not download shared track from Google Drive (HTTP \(http.statusCode))."
+            )
+        }
+
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")
+        let prefixData: Data
+        if let handle = try? FileHandle(forReadingFrom: downloadedTempURL) {
+            prefixData = (try? handle.read(upToCount: 512)) ?? Data()
+            try? handle.close()
+        } else {
+            prefixData = Data()
+        }
+
+        if PublicDriveDownloadHelper.isLikelyHTMLResponse(contentType: contentType, prefixBytes: prefixData) {
+            let htmlData = (try? Data(contentsOf: downloadedTempURL)) ?? Data()
+            try? fileManager.removeItem(at: downloadedTempURL)
+            if allowConfirmationRetry,
+               let html = String(data: htmlData, encoding: .utf8),
+               let confirmURL = PublicDriveDownloadHelper.extractVirusScanConfirmationURL(from: html) {
+                return try await performPublicDriveFileDownload(
+                    url: confirmURL,
+                    expectedSize: expectedSize,
+                    onProgress: onProgress,
+                    allowConfirmationRetry: false
+                )
+            }
+            throw DriveError.apiError(
+                statusCode: 403,
+                message: "This shared track is private or temporarily rate-limited by Google Drive."
+            )
+        }
+
+        let safeTempURL = fileManager.temporaryDirectory
+            .appendingPathComponent("ffmini-public-download-\(UUID().uuidString)")
+        try fileManager.moveItem(at: downloadedTempURL, to: safeTempURL)
+        return safeTempURL
+    }
+
+    /// Moves an already-downloaded shared audio file into `DriveOffline`, extracts metadata/artwork,
+    /// and registers it in the local library so playback starts immediately without re-downloading.
+    func registerImportedSharedTrack(
+        localTempURL: URL,
+        uploadedItem: DriveItem,
+        albumName: String
+    ) async throws -> Track {
+        ensureDirectoriesExist()
+
+        let ext = uploadedItem.inferredExtension ?? "mp3"
+        let filename = "\(uploadedItem.id).\(ext)"
+        let destinationURL = offlineDirectory.appendingPathComponent(filename)
+
+        var canCacheLocally = true
+        do {
+            try enforceDiskSpaceSafetyGuard(protectedFileIDs: [uploadedItem.id])
+        } catch {
+            canCacheLocally = false
+        }
+
+        var offlineRelativePath: String?
+        var metadata: ExtractedAudioMetadata?
+        var artworkPath: String?
+
+        if canCacheLocally {
+            if fileManager.fileExists(atPath: destinationURL.path) {
+                try? fileManager.removeItem(at: destinationURL)
+            }
+            try fileManager.copyItem(at: localTempURL, to: destinationURL)
+            excludeFromBackup(destinationURL)
+            touchFile(destinationURL)
+            offlineRelativePath = "DriveOffline/\(filename)"
+            let extracted = await AudioMetadataExtractor.extract(from: destinationURL)
+            metadata = extracted
+            artworkPath = saveArtworkIfPresent(extracted.artworkData, trackID: "gdrive-\(uploadedItem.id)")
+        }
+
+        var track = uploadedItem.toTrack(
+            albumName: albumName,
+            offlineRelativePath: offlineRelativePath,
+            dateAdded: uploadedItem.dateAdded ?? Date()
+        )
+        track.title = metadata?.title ?? uploadedItem.displayTitle
+        track.artist = metadata?.artist ?? ""
+        track.album = metadata?.album ?? albumName
+        track.duration = metadata?.duration ?? 0
+        track.artworkRelativePath = artworkPath
+
+        if offlineRelativePath != nil {
+            libraryService?.registerOfflineDriveTrack(track)
+            enforceCacheLimit(protectedFileIDs: [uploadedItem.id])
+        }
+        return track
+    }
+
     // MARK: - Authorized HTTP Helpers
 
     private func validAccessToken() async throws -> String {
@@ -1735,6 +2216,47 @@ final class GoogleDriveService: DriveAudioResolving {
             throw DriveError.notSignedIn
         }
         return token
+    }
+
+    private func performAuthorizedMutation(
+        url: URL,
+        method: String,
+        body: Data? = nil,
+        contentType: String? = nil,
+        allowRetry: Bool = true
+    ) async throws -> Data {
+        let token = try await validAccessToken()
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 60
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let contentType {
+            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        request.httpBody = body
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw DriveError.invalidResponse
+        }
+
+        if http.statusCode == 401 && allowRetry {
+            return try await performAuthorizedMutation(
+                url: url,
+                method: method,
+                body: body,
+                contentType: contentType,
+                allowRetry: false
+            )
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            throw Self.parseAPIError(statusCode: http.statusCode, data: data)
+        }
+
+        return data
     }
 
     private func performAuthorizedDataRequest(

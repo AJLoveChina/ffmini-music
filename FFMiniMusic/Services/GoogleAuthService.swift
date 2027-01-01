@@ -163,6 +163,26 @@ final class GoogleAuthService {
         applySignedInUser(nil)
     }
 
+    /// Returns a fresh Google OIDC ID token (`aud == GIDClientID`) for authenticating
+    /// share management requests against `music.ffmini.com/api/share`.
+    func validIDToken() async throws -> String {
+        if GIDSignIn.sharedInstance.currentUser == nil && isConfigured {
+            await restorePreviousSignIn()
+        }
+        guard let user = GIDSignIn.sharedInstance.currentUser else {
+            throw GoogleDriveService.DriveError.notSignedIn
+        }
+        let refreshed = try await user.refreshTokensIfNeeded()
+        applySignedInUser(refreshed)
+        guard let idToken = refreshed.idToken?.tokenString, !idToken.isEmpty else {
+            throw GoogleDriveService.DriveError.apiError(
+                statusCode: 401,
+                message: "Your Google sign-in token expired. Please sign in again."
+            )
+        }
+        return idToken
+    }
+
     private func ensureSDKConfiguration() {
         GIDSignIn.sharedInstance.configuration = GIDConfiguration(clientID: config.googleClientID)
     }

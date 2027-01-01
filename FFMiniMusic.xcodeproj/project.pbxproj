@@ -40,6 +40,10 @@
 		100000360000000000000001 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000370000000000000001 /* CarPlaySceneDelegate.swift */; };
 		100000370000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 200000390000000000000001 /* PrivacyInfo.xcprivacy */; };
 		100000380000000000000001 /* ManageTracksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000400000000000000001 /* ManageTracksView.swift */; };
+		100000390000000000000001 /* MusicShare.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000410000000000000001 /* MusicShare.swift */; };
+		100000400000000000000001 /* MusicShareService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000420000000000000001 /* MusicShareService.swift */; };
+		100000410000000000000001 /* ShareMusicView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000430000000000000001 /* ShareMusicView.swift */; };
+		100000420000000000000001 /* IncomingShareSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000440000000000000001 /* IncomingShareSheetView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -88,6 +92,10 @@
 		200000380000000000000001 /* FFMiniMusic.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = FFMiniMusic.entitlements; sourceTree = "<group>"; };
 		200000390000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		200000400000000000000001 /* ManageTracksView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManageTracksView.swift; sourceTree = "<group>"; };
+		200000410000000000000001 /* MusicShare.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicShare.swift; sourceTree = "<group>"; };
+		200000420000000000000001 /* MusicShareService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicShareService.swift; sourceTree = "<group>"; };
+		200000430000000000000001 /* ShareMusicView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareMusicView.swift; sourceTree = "<group>"; };
+		200000440000000000000001 /* IncomingShareSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncomingShareSheetView.swift; sourceTree = "<group>"; };
 		200000900000000000000001 /* FFMiniMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FFMiniMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		200000910000000000000001 /* FFMiniMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FFMiniMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -160,6 +168,7 @@
 				200000040000000000000001 /* DriveItem.swift */,
 				200000050000000000000001 /* PlaybackState.swift */,
 				200000270000000000000001 /* Album.swift */,
+				200000410000000000000001 /* MusicShare.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -174,6 +183,7 @@
 				200000100000000000000001 /* GoogleAuthService.swift */,
 				200000110000000000000001 /* GoogleDriveService.swift */,
 				200000330000000000000001 /* SleepTimerManager.swift */,
+				200000420000000000000001 /* MusicShareService.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -234,6 +244,8 @@
 			children = (
 				200000210000000000000001 /* SettingsView.swift */,
 				200000400000000000000001 /* ManageTracksView.swift */,
+				200000430000000000000001 /* ShareMusicView.swift */,
+				200000440000000000000001 /* IncomingShareSheetView.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -411,6 +423,10 @@
 				100000340000000000000001 /* AppContainer.swift in Sources */,
 				100000360000000000000001 /* CarPlaySceneDelegate.swift in Sources */,
 				100000380000000000000001 /* ManageTracksView.swift in Sources */,
+				100000390000000000000001 /* MusicShare.swift in Sources */,
+				100000400000000000000001 /* MusicShareService.swift in Sources */,
+				100000410000000000000001 /* ShareMusicView.swift in Sources */,
+				100000420000000000000001 /* IncomingShareSheetView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

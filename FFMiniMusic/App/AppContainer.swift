@@ -11,6 +11,7 @@ final class AppContainer {
     let googleAuthService: GoogleAuthService
     let googleDriveService: GoogleDriveService
     let audioPlayerService: AudioPlayerService
+    let musicShareService: MusicShareService
 
     private var restoreSignInTask: Task<Void, Never>?
 
@@ -18,12 +19,14 @@ final class AppContainer {
         let library = LocalMusicLibraryService()
         let auth = GoogleAuthService()
         let drive = GoogleDriveService(libraryService: library)
+        let share = MusicShareService(authService: auth, driveService: drive)
         let player = AudioPlayerService(driveResolver: drive) { updatedTrack in
             library.updateTrackMetadata(updatedTrack)
         }
 
         auth.onUserChanged = { user in
             drive.updateAuthorizer(from: user)
+            share.handleUserChanged(email: user?.profile?.email)
         }
 
         let initialTracks = LibraryTrackCatalog.combinedTracks(
@@ -38,6 +41,7 @@ final class AppContainer {
         self.googleAuthService = auth
         self.googleDriveService = drive
         self.audioPlayerService = player
+        self.musicShareService = share
 
         drive.setEnsureSignedInHandler { [weak self] in
             await self?.restoreGoogleSignInIfNeeded()
