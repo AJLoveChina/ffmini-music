@@ -2058,8 +2058,7 @@ final class GoogleDriveService: DriveAudioResolving {
         let permissions: [Entry]?
     }
 
-    /// Returns `true` if the Drive file already has an `"anyone"` (public link) permission.
-    func isFilePubliclyShared(fileId: String) async throws -> Bool {
+    private func listPermissions(fileId: String) async throws -> [DrivePermissionListResponse.Entry] {
         let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
         guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)/permissions") else {
             throw DriveError.invalidRequestURL
@@ -2074,15 +2073,39 @@ final class GoogleDriveService: DriveAudioResolving {
 
         let data = try await performAuthorizedDataRequest(url: url)
         let response = try JSONDecoder().decode(DrivePermissionListResponse.self, from: data)
-        return (response.permissions ?? []).contains { $0.type?.lowercased() == "anyone" }
+        return response.permissions ?? []
+    }
+
+    private func deletePermission(fileId: String, permissionId: String) async throws {
+        let encodedFileID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        let encodedPermissionID = permissionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? permissionId
+        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedFileID)/permissions/\(encodedPermissionID)") else {
+            throw DriveError.invalidRequestURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "supportsAllDrives", value: "true")
+        ]
+        guard let url = components.url else {
+            throw DriveError.invalidRequestURL
+        }
+
+        do {
+            _ = try await performAuthorizedMutation(url: url, method: "DELETE")
+        } catch let DriveError.apiError(statusCode, _) where statusCode == 404 {
+            return
+        }
+    }
+
+    /// Returns `true` if the Drive file already has an `"anyone"` (public link) permission.
+    func isFilePubliclyShared(fileId: String) async throws -> Bool {
+        let permissions = try await listPermissions(fileId: fileId)
+        return permissions.contains { $0.type?.lowercased() == "anyone" }
     }
 
     /// Ensures the file is readable by anyone with the unlisted link (`allowFileDiscovery: false`).
-    /// Returns `true` if FFmini Music added the permission, or `false` if it was already publicly shared.
-    @discardableResult
-    func ensurePublicReadPermission(fileId: String) async throws -> Bool {
+    func ensurePublicReadPermission(fileId: String) async throws {
         if (try? await isFilePubliclyShared(fileId: fileId)) == true {
-            return false
+            return
         }
 
         let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
@@ -2103,46 +2126,47 @@ final class GoogleDriveService: DriveAudioResolving {
         ]
         let body = try JSONSerialization.data(withJSONObject: payload)
         _ = try await performAuthorizedMutation(url: url, method: "POST", body: body, contentType: "application/json")
-        return true
     }
 
-    /// Removes the `"anyoneWithLink"` public permission from a Drive file. Treats `404` as already private.
+    /// Removes all public `"anyone"` permissions (e.g., `"anyoneWithLink"` or `"anyone"`) from a Drive file
+    /// so the file becomes private. Treats `404` as already private.
     func removePublicReadPermission(fileId: String) async throws {
-        let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
-        guard var components = URLComponents(string: "\(Self.driveFilesEndpoint)/\(encodedID)/permissions/anyoneWithLink") else {
-            throw DriveError.invalidRequestURL
-        }
-        components.queryItems = [
-            URLQueryItem(name: "supportsAllDrives", value: "true")
-        ]
-        guard let url = components.url else {
-            throw DriveError.invalidRequestURL
-        }
-
-        do {
-            _ = try await performAuthorizedMutation(url: url, method: "DELETE")
-        } catch let DriveError.apiError(statusCode, _) where statusCode == 404 {
+        if let permissions = try? await listPermissions(fileId: fileId) {
+            var seenPermissionIDs = Set<String>()
+            let publicPermissionIDs = permissions.compactMap { entry -> String? in
+                guard entry.type?.lowercased() == "anyone",
+                      let id = entry.id?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty,
+                      seenPermissionIDs.insert(id).inserted else {
+                    return nil
+                }
+                return id
+            }
+            for permissionID in publicPermissionIDs {
+                try await deletePermission(fileId: fileId, permissionId: permissionID)
+            }
             return
         }
+
+        // Fallback if permission listing fails: attempt deleting common public permission IDs.
+        try await deletePermission(fileId: fileId, permissionId: "anyoneWithLink")
+        try await deletePermission(fileId: fileId, permissionId: "anyone")
     }
 
     /// Ensures public unlisted read permission (`allowFileDiscovery: false`) on multiple Drive files
     /// using Google Drive API v3 `multipart/mixed` batch requests (chunked up to `DriveBatchHTTP.maxBatchSize`).
-    /// Returns `[fileId: madePublicByApp]` where `true` means FFmini Music added the permission and
-    /// `false` means the file already had an `"anyone"` permission.
     func ensurePublicReadPermissions(
         fileIds: [String],
         onProgress: (@MainActor (Int, Int) -> Void)? = nil
-    ) async throws -> [String: Bool] {
+    ) async throws {
         var seen = Set<String>()
         let uniqueIDs = fileIds.filter { !$0.isEmpty && seen.insert($0).inserted }
-        guard !uniqueIDs.isEmpty else { return [:] }
+        guard !uniqueIDs.isEmpty else { return }
 
         if uniqueIDs.count == 1 {
-            let fileId = uniqueIDs[0]
-            let madePublic = try await ensurePublicReadPermission(fileId: fileId)
+            try await ensurePublicReadPermission(fileId: uniqueIDs[0])
             onProgress?(1, 1)
-            return [fileId: madePublic]
+            return
         }
 
         let permissionPayload: [String: Any] = [
@@ -2152,8 +2176,6 @@ final class GoogleDriveService: DriveAudioResolving {
         ]
         let permissionBody = try JSONSerialization.data(withJSONObject: permissionPayload)
 
-        var results: [String: Bool] = [:]
-        results.reserveCapacity(uniqueIDs.count)
         let batchSize = DriveBatchHTTP.maxBatchSize
         var completedCount = 0
 
@@ -2180,10 +2202,9 @@ final class GoogleDriveService: DriveAudioResolving {
                    (200...299).contains(res.statusCode),
                    let decoded = try? JSONDecoder().decode(DrivePermissionListResponse.self, from: res.body),
                    (decoded.permissions ?? []).contains(where: { $0.type?.lowercased() == "anyone" }) {
-                    results[fileId] = false
-                } else {
-                    needsPublicPermission.append(fileId)
+                    continue
                 }
+                needsPublicPermission.append(fileId)
             }
 
             // Step 2: Create public read permission for files that aren't already public in one batch POST call.
@@ -2208,7 +2229,7 @@ final class GoogleDriveService: DriveAudioResolving {
                         continue
                     }
                     if (200...299).contains(res.statusCode) {
-                        results[fileId] = true
+                        continue
                     } else if res.statusCode == 429 || res.statusCode >= 500 {
                         retryFileIDs.append(fileId)
                     } else {
@@ -2218,19 +2239,17 @@ final class GoogleDriveService: DriveAudioResolving {
 
                 for retryID in retryFileIDs {
                     try? await Task.sleep(for: .milliseconds(250))
-                    results[retryID] = try await ensurePublicReadPermission(fileId: retryID)
+                    try await ensurePublicReadPermission(fileId: retryID)
                 }
             }
 
             completedCount += chunk.count
             onProgress?(completedCount, uniqueIDs.count)
         }
-
-        return results
     }
 
-    /// Best-effort removal of `"anyoneWithLink"` public permissions across multiple Drive files
-    /// using Google Drive API v3 `multipart/mixed` batch requests.
+    /// Best-effort removal of all public `"anyone"` permissions across multiple Drive files
+    /// using Google Drive API v3 `multipart/mixed` batch requests so every file becomes private.
     func removePublicReadPermissions(
         fileIds: [String],
         onProgress: (@MainActor (Int, Int) -> Void)? = nil
@@ -2252,22 +2271,79 @@ final class GoogleDriveService: DriveAudioResolving {
             let end = min(start + batchSize, uniqueIDs.count)
             let chunk = Array(uniqueIDs[start..<end])
 
-            let deleteRequests: [DriveBatchHTTP.SubRequest] = chunk.enumerated().map { idx, fileId in
+            // Step 1: Discover all `"anyone"` permission IDs on each file in one batch GET call
+            // so both `"anyoneWithLink"` and `"anyone"` (or any other public ID) are removed.
+            let getRequests: [DriveBatchHTTP.SubRequest] = chunk.enumerated().map { idx, fileId in
                 let encodedID = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
                 return DriveBatchHTTP.SubRequest(
-                    contentID: "del-\(idx)",
-                    method: "DELETE",
-                    pathAndQuery: "/drive/v3/files/\(encodedID)/permissions/anyoneWithLink?supportsAllDrives=true"
+                    contentID: "get-\(idx)",
+                    method: "GET",
+                    pathAndQuery: "/drive/v3/files/\(encodedID)/permissions?fields=permissions(id,type)&supportsAllDrives=true"
                 )
             }
 
-            if let responses = try? await executeBatchRequests(deleteRequests) {
+            if let getResponses = try? await executeBatchRequests(getRequests) {
+                var targetsToDelete: [(fileId: String, permissionId: String)] = []
+                var fallbackFileIDs: [String] = []
+                var seenFallback = Set<String>()
+
                 for (idx, fileId) in chunk.enumerated() {
-                    let status = responses["del-\(idx)"]?.statusCode
-                    if status == nil || status == 429 || (status ?? 0) >= 500 {
-                        try? await Task.sleep(for: .milliseconds(250))
-                        try? await removePublicReadPermission(fileId: fileId)
+                    guard let res = getResponses["get-\(idx)"],
+                          (200...299).contains(res.statusCode),
+                          let decoded = try? JSONDecoder().decode(DrivePermissionListResponse.self, from: res.body) else {
+                        if seenFallback.insert(fileId).inserted {
+                            fallbackFileIDs.append(fileId)
+                        }
+                        continue
                     }
+
+                    var seenPermissionIDs = Set<String>()
+                    for entry in decoded.permissions ?? [] {
+                        guard entry.type?.lowercased() == "anyone",
+                              let permissionId = entry.id?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !permissionId.isEmpty,
+                              seenPermissionIDs.insert(permissionId).inserted else {
+                            continue
+                        }
+                        targetsToDelete.append((fileId: fileId, permissionId: permissionId))
+                    }
+                }
+
+                // Step 2: Delete all discovered public permissions in batch.
+                for delStart in stride(from: 0, to: targetsToDelete.count, by: batchSize) {
+                    let delEnd = min(delStart + batchSize, targetsToDelete.count)
+                    let delChunk = Array(targetsToDelete[delStart..<delEnd])
+                    let deleteRequests: [DriveBatchHTTP.SubRequest] = delChunk.enumerated().map { idx, target in
+                        let encodedFileID = target.fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? target.fileId
+                        let encodedPermissionID = target.permissionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? target.permissionId
+                        return DriveBatchHTTP.SubRequest(
+                            contentID: "del-\(idx)",
+                            method: "DELETE",
+                            pathAndQuery: "/drive/v3/files/\(encodedFileID)/permissions/\(encodedPermissionID)?supportsAllDrives=true"
+                        )
+                    }
+
+                    if let responses = try? await executeBatchRequests(deleteRequests) {
+                        for (idx, target) in delChunk.enumerated() {
+                            let status = responses["del-\(idx)"]?.statusCode
+                            if status == nil || status == 429 || (status ?? 0) >= 500 {
+                                if seenFallback.insert(target.fileId).inserted {
+                                    fallbackFileIDs.append(target.fileId)
+                                }
+                            }
+                        }
+                    } else {
+                        for target in delChunk {
+                            if seenFallback.insert(target.fileId).inserted {
+                                fallbackFileIDs.append(target.fileId)
+                            }
+                        }
+                    }
+                }
+
+                for fileId in fallbackFileIDs {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    try? await removePublicReadPermission(fileId: fileId)
                 }
             } else {
                 for fileId in chunk {

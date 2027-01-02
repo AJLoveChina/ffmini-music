@@ -2615,7 +2615,7 @@ final class FFMiniMusicTests: XCTestCase {
             modifiedTime: nil,
             fileExtension: "flac"
         )
-        let sharedTrack = SharedTrackItem(from: item, madePublicByApp: true)
+        let sharedTrack = SharedTrackItem(from: item)
         let manifest = SharedMusicManifest(name: "Weekend Mix", tracks: [sharedTrack])
 
         let encoded = try MusicShareService.encodeManifest(manifest)
@@ -2624,8 +2624,31 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(decoded?.name, "Weekend Mix")
         XCTAssertEqual(decoded?.tracks.count, 1)
         XCTAssertEqual(decoded?.tracks.first?.id, "drive-file-123")
-        XCTAssertEqual(decoded?.tracks.first?.madePublicByApp, true)
         XCTAssertEqual(decoded?.totalSizeBytes, 18_500_000)
+
+        // Legacy manifests that still include `madePublicByApp` decode cleanly.
+        let legacyJSON = """
+        {
+          "version": 1,
+          "name": "Legacy Mix",
+          "createdAt": "2027-01-01T00:00:00Z",
+          "updatedAt": "2027-01-01T00:00:00Z",
+          "tracks": [
+            {
+              "id": "legacy-track-1",
+              "name": "Legacy.mp3",
+              "title": "Legacy",
+              "mimeType": "audio/mpeg",
+              "size": 1024,
+              "fileExtension": "mp3",
+              "madePublicByApp": false
+            }
+          ]
+        }
+        """
+        let decodedLegacy = MusicShareService.decodeManifest(from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy?.name, "Legacy Mix")
+        XCTAssertEqual(decodedLegacy?.tracks.map(\.id), ["legacy-track-1"])
 
         let noExtTrack = SharedTrackItem(
             id: "f2",
@@ -2728,8 +2751,12 @@ final class FFMiniMusicTests: XCTestCase {
         let mockSession = URLSession(configuration: config)
 
         var batchCallCount = 0
+        var publicPermissionByFileID: [String: String] = [
+            "file-0": "anyoneWithLink",
+            "file-52": "anyone"
+        ]
         var createdIDs = Set<String>()
-        var deletedIDs = Set<String>()
+        var deletedPermissions: [String: String] = [:]
 
         MockDriveURLProtocol.handler = { request in
             let url = request.url!
@@ -2739,9 +2766,15 @@ final class FFMiniMusicTests: XCTestCase {
             batchCallCount += 1
             return Self.handleMockDriveBatchRequest(
                 request: request,
-                alreadyPublicPredicate: { $0 == "file-0" || $0 == "file-52" },
-                onCreatedPermission: { createdIDs.insert($0) },
-                onDeletedPermission: { deletedIDs.insert($0) }
+                publicPermissionIDProvider: { publicPermissionByFileID[$0] },
+                onCreatedPermission: { fileID in
+                    createdIDs.insert(fileID)
+                    publicPermissionByFileID[fileID] = "anyoneWithLink"
+                },
+                onDeletedPermission: { fileID, permissionID in
+                    deletedPermissions[fileID] = permissionID
+                    publicPermissionByFileID.removeValue(forKey: fileID)
+                }
             )
         }
         defer { MockDriveURLProtocol.handler = nil }
@@ -2755,26 +2788,25 @@ final class FFMiniMusicTests: XCTestCase {
 
         // 55 files (> maxBatchSize of 50) -> 2 GET batches + 2 POST batches = 4 batch calls total (vs 110 single calls).
         let fileIDs = (0..<55).map { "file-\($0)" }
-        let results = try await drive.ensurePublicReadPermissions(fileIds: fileIDs)
+        try await drive.ensurePublicReadPermissions(fileIds: fileIDs)
         XCTAssertEqual(batchCallCount, 4)
-        XCTAssertEqual(results.count, 55)
-        XCTAssertEqual(results["file-0"], false)
-        XCTAssertEqual(results["file-52"], false)
-        XCTAssertEqual(results["file-1"], true)
-        XCTAssertEqual(results["file-54"], true)
         XCTAssertEqual(createdIDs.count, 53)
         XCTAssertFalse(createdIDs.contains("file-0"))
         XCTAssertFalse(createdIDs.contains("file-52"))
 
-        // Batch DELETE of 55 files -> 2 DELETE batches (50 + 5).
+        // Batch removal of 55 files -> 2 GET batches + 2 DELETE batches = 4 batch calls,
+        // removing both `"anyoneWithLink"` and `"anyone"` permission IDs.
         batchCallCount = 0
         await drive.removePublicReadPermissions(fileIds: fileIDs)
-        XCTAssertEqual(batchCallCount, 2)
-        XCTAssertEqual(deletedIDs.count, 55)
+        XCTAssertEqual(batchCallCount, 4)
+        XCTAssertEqual(deletedPermissions.count, 55)
+        XCTAssertEqual(deletedPermissions["file-0"], "anyoneWithLink")
+        XCTAssertEqual(deletedPermissions["file-52"], "anyone")
+        XCTAssertTrue(publicPermissionByFileID.isEmpty)
     }
 
     @MainActor
-    func testMusicShareServiceSaveAndStopSharingPreservesPreexistingPublicFiles() async throws {
+    func testMusicShareServiceSaveAndStopSharingMakesAllTracksPrivate() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("ffmini-share-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -2784,7 +2816,11 @@ final class FFMiniMusicTests: XCTestCase {
         config.protocolClasses = [MockDriveURLProtocol.self]
         let mockSession = URLSession(configuration: config)
 
+        var publicPermissionByFileID: [String: String] = [
+            "track-already-public": "anyone"
+        ]
         var deletedPermissionFileIDs: [String] = []
+        var deletedPermissionIDsByFile: [String: String] = [:]
         var createdPermissionFileIDs: [String] = []
         var batchEndpointCallCount = 0
         var deletedBackendShare = false
@@ -2799,35 +2835,52 @@ final class FFMiniMusicTests: XCTestCase {
                 batchEndpointCallCount += 1
                 return Self.handleMockDriveBatchRequest(
                     request: request,
-                    alreadyPublicPredicate: { $0.contains("track-already-public") },
-                    onCreatedPermission: { createdPermissionFileIDs.append($0) },
-                    onDeletedPermission: { deletedPermissionFileIDs.append($0) }
+                    publicPermissionIDProvider: { publicPermissionByFileID[$0] },
+                    onCreatedPermission: { fileID in
+                        createdPermissionFileIDs.append(fileID)
+                        publicPermissionByFileID[fileID] = "anyoneWithLink"
+                    },
+                    onDeletedPermission: { fileID, permissionID in
+                        deletedPermissionFileIDs.append(fileID)
+                        deletedPermissionIDsByFile[fileID] = permissionID
+                        publicPermissionByFileID.removeValue(forKey: fileID)
+                    }
                 )
             }
 
             // Single-file permission calls (e.g. manifest-file-999 or single-track privatization).
             if method == "GET", path.hasSuffix("/permissions") {
-                let isAlreadyPublic = path.contains("track-already-public")
-                let body = isAlreadyPublic
-                    ? #"{"permissions":[{"id":"anyoneWithLink","type":"anyone","role":"reader"}]}"#
-                    : #"{"permissions":[{"id":"owner","type":"user","role":"owner"}]}"#
+                let parts = path.split(separator: "/").map(String.init)
+                let fileID = parts.count >= 2 ? parts[parts.count - 2] : ""
+                let body: String
+                if let permID = publicPermissionByFileID[fileID] {
+                    body = #"{"permissions":[{"id":"\#(permID)","type":"anyone","role":"reader"}]}"#
+                } else {
+                    body = #"{"permissions":[{"id":"owner","type":"user","role":"owner"}]}"#
+                }
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
             }
 
             if method == "POST", path.hasSuffix("/permissions") {
-                let parts = path.split(separator: "/")
+                let parts = path.split(separator: "/").map(String.init)
                 if parts.count >= 2 {
-                    createdPermissionFileIDs.append(String(parts[parts.count - 2]))
+                    let fileID = parts[parts.count - 2]
+                    createdPermissionFileIDs.append(fileID)
+                    publicPermissionByFileID[fileID] = "anyoneWithLink"
                 }
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"id":"anyoneWithLink"}"#.utf8))
             }
 
-            if method == "DELETE", path.hasSuffix("/permissions/anyoneWithLink") {
-                let parts = path.split(separator: "/")
-                if parts.count >= 3 {
-                    deletedPermissionFileIDs.append(String(parts[parts.count - 3]))
+            if method == "DELETE" {
+                let parts = path.split(separator: "/").map(String.init)
+                if parts.count >= 3, parts[parts.count - 2] == "permissions" {
+                    let fileID = parts[parts.count - 3]
+                    let permissionID = parts[parts.count - 1]
+                    deletedPermissionFileIDs.append(fileID)
+                    deletedPermissionIDsByFile[fileID] = permissionID
+                    publicPermissionByFileID.removeValue(forKey: fileID)
+                    return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
                 }
-                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
             }
 
             // Folder lookup / creation
@@ -2893,15 +2946,18 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertFalse(createdPermissionFileIDs.contains("track-already-public"))
         XCTAssertTrue(createdPermissionFileIDs.contains("manifest-file-999"))
 
+        // Stopping sharing always makes ALL shared tracks private, even tracks that were originally public.
         try await shareService.stopSharing()
         XCTAssertTrue(deletedBackendShare)
         XCTAssertEqual(deletedManifestFileID, "manifest-file-999")
-        XCTAssertEqual(deletedPermissionFileIDs, ["track-private"])
+        XCTAssertEqual(Set(deletedPermissionFileIDs), Set(["track-private", "track-already-public"]))
+        XCTAssertEqual(deletedPermissionIDsByFile["track-private"], "anyoneWithLink")
+        XCTAssertEqual(deletedPermissionIDsByFile["track-already-public"], "anyone")
         XCTAssertFalse(shareService.isSharingActive)
     }
 
     @MainActor
-    func testMusicShareServiceRemoveSharedTrackUpdatesManifestAndRevertsPermission() async throws {
+    func testMusicShareServiceRemoveSharedTrackUpdatesManifestAndMakesTrackPrivate() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("ffmini-share-remove-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -2911,6 +2967,9 @@ final class FFMiniMusicTests: XCTestCase {
         config.protocolClasses = [MockDriveURLProtocol.self]
         let mockSession = URLSession(configuration: config)
 
+        var publicPermissionByFileID: [String: String] = [
+            "track-already-public": "anyone"
+        ]
         var deletedPermissionFileIDs: [String] = []
         var putCallCount = 0
 
@@ -2922,30 +2981,45 @@ final class FFMiniMusicTests: XCTestCase {
             if method == "POST", path == "/batch/drive/v3" {
                 return Self.handleMockDriveBatchRequest(
                     request: request,
-                    alreadyPublicPredicate: { $0.contains("track-already-public") },
-                    onCreatedPermission: { _ in },
-                    onDeletedPermission: { deletedPermissionFileIDs.append($0) }
+                    publicPermissionIDProvider: { publicPermissionByFileID[$0] },
+                    onCreatedPermission: { fileID in
+                        publicPermissionByFileID[fileID] = "anyoneWithLink"
+                    },
+                    onDeletedPermission: { fileID, _ in
+                        deletedPermissionFileIDs.append(fileID)
+                        publicPermissionByFileID.removeValue(forKey: fileID)
+                    }
                 )
             }
 
             if method == "GET", path.hasSuffix("/permissions") {
-                let isAlreadyPublic = path.contains("track-already-public")
-                let body = isAlreadyPublic
-                    ? #"{"permissions":[{"id":"anyoneWithLink","type":"anyone","role":"reader"}]}"#
-                    : #"{"permissions":[{"id":"owner","type":"user","role":"owner"}]}"#
+                let parts = path.split(separator: "/").map(String.init)
+                let fileID = parts.count >= 2 ? parts[parts.count - 2] : ""
+                let body: String
+                if let permID = publicPermissionByFileID[fileID] {
+                    body = #"{"permissions":[{"id":"\#(permID)","type":"anyone","role":"reader"}]}"#
+                } else {
+                    body = #"{"permissions":[{"id":"owner","type":"user","role":"owner"}]}"#
+                }
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
             }
 
             if method == "POST", path.hasSuffix("/permissions") {
+                let parts = path.split(separator: "/").map(String.init)
+                if parts.count >= 2 {
+                    publicPermissionByFileID[parts[parts.count - 2]] = "anyoneWithLink"
+                }
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"id":"anyoneWithLink"}"#.utf8))
             }
 
-            if method == "DELETE", path.hasSuffix("/permissions/anyoneWithLink") {
-                let parts = path.split(separator: "/")
-                if parts.count >= 3 {
-                    deletedPermissionFileIDs.append(String(parts[parts.count - 3]))
+            if method == "DELETE" {
+                let parts = path.split(separator: "/").map(String.init)
+                if parts.count >= 3, parts[parts.count - 2] == "permissions" {
+                    let fileID = parts[parts.count - 3]
+                    deletedPermissionFileIDs.append(fileID)
+                    publicPermissionByFileID.removeValue(forKey: fileID)
+                    return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
                 }
-                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
             }
 
             if method == "GET", path == "/drive/v3/files" {
@@ -2993,12 +3067,13 @@ final class FFMiniMusicTests: XCTestCase {
         XCTAssertEqual(shareService.activeSharedTrackCount, 2)
         XCTAssertTrue(shareService.removingTrackIDs.isEmpty)
 
-        let updated = try await shareService.removeSharedTrack(id: "track-private")
+        // Removing a track always makes it private even if it was originally public before sharing.
+        let updated = try await shareService.removeSharedTrack(id: "track-already-public")
         XCTAssertEqual(updated.trackCount, 1)
         XCTAssertEqual(shareService.activeSharedTrackCount, 1)
         XCTAssertTrue(shareService.removingTrackIDs.isEmpty)
-        XCTAssertEqual(shareService.currentManifest?.tracks.map(\.id), ["track-already-public"])
-        XCTAssertEqual(deletedPermissionFileIDs, ["track-private"])
+        XCTAssertEqual(shareService.currentManifest?.tracks.map(\.id), ["track-private"])
+        XCTAssertEqual(deletedPermissionFileIDs, ["track-already-public"])
     }
 
     // MARK: - Local Music Upload to Google Drive Tests
@@ -3422,9 +3497,9 @@ final class FFMiniMusicTests: XCTestCase {
 
     private static func handleMockDriveBatchRequest(
         request: URLRequest,
-        alreadyPublicPredicate: (String) -> Bool,
+        publicPermissionIDProvider: (String) -> String?,
         onCreatedPermission: (String) -> Void,
-        onDeletedPermission: (String) -> Void
+        onDeletedPermission: (String, String) -> Void
     ) -> (HTTPURLResponse, Data) {
         let url = request.url!
         let contentType = request.value(forHTTPHeaderField: "Content-Type")
@@ -3470,17 +3545,20 @@ final class FFMiniMusicTests: XCTestCase {
             if subMethod == "GET", subPath.hasSuffix("/permissions"), pathSegments.count >= 2 {
                 let fileID = pathSegments[pathSegments.count - 2]
                 statusLine = "HTTP/1.1 200 OK"
-                innerJSON = alreadyPublicPredicate(fileID)
-                    ? #"{"permissions":[{"id":"anyoneWithLink","type":"anyone","role":"reader"}]}"#
-                    : #"{"permissions":[{"id":"owner","type":"user","role":"owner"}]}"#
+                if let permID = publicPermissionIDProvider(fileID) {
+                    innerJSON = #"{"permissions":[{"id":"\#(permID)","type":"anyone","role":"reader"}]}"#
+                } else {
+                    innerJSON = #"{"permissions":[{"id":"owner","type":"user","role":"owner"}]}"#
+                }
             } else if subMethod == "POST", subPath.hasSuffix("/permissions"), pathSegments.count >= 2 {
                 let fileID = pathSegments[pathSegments.count - 2]
                 onCreatedPermission(fileID)
                 statusLine = "HTTP/1.1 200 OK"
                 innerJSON = #"{"id":"anyoneWithLink"}"#
-            } else if subMethod == "DELETE", subPath.hasSuffix("/permissions/anyoneWithLink"), pathSegments.count >= 3 {
+            } else if subMethod == "DELETE", pathSegments.count >= 3, pathSegments[pathSegments.count - 2] == "permissions" {
                 let fileID = pathSegments[pathSegments.count - 3]
-                onDeletedPermission(fileID)
+                let permissionID = pathSegments[pathSegments.count - 1]
+                onDeletedPermission(fileID, permissionID)
                 statusLine = "HTTP/1.1 204 No Content"
                 innerJSON = ""
             }

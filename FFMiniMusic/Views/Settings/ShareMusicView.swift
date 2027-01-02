@@ -148,7 +148,7 @@ struct ShareMusicView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Your share link will stop working immediately, and previous Google Drive permissions will be restored.")
+            Text("This link will stop working and all shared tracks will be made private in Google Drive.")
         }
         .alert(
             "Unable to Update Share",
@@ -265,7 +265,7 @@ struct ShareMusicView: View {
                         .padding(.top, 1)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Shared music is public — anyone with your link can view and download the shared files.")
+                        Text("Anyone with the link can access shared tracks. Stopping sharing makes all shared tracks private in Google Drive.")
                             .font(.footnote)
                             .foregroundStyle(.primary.opacity(0.85))
                             .fixedSize(horizontal: false, vertical: true)
@@ -411,7 +411,7 @@ struct ShareMusicView: View {
                 }
                 .padding(.vertical, 4)
             } footer: {
-                Text("Anyone with your link can view and download these files. Stopping sharing restores previous Google Drive permissions.")
+                Text("Anyone with the link can access these tracks. Stopping sharing makes all shared tracks private in Google Drive.")
             }
 
             Section {
@@ -515,7 +515,7 @@ struct ShareMusicView: View {
     private func performRemoveTrack(_ track: SharedTrackItem) async {
         do {
             _ = try await shareService.removeSharedTrack(id: track.id)
-            showToast("Track removed from share")
+            showToast("Removed and made private")
         } catch {
             actionError = error.localizedDescription
         }

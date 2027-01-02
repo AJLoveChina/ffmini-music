@@ -7,9 +7,6 @@ struct SharedTrackItem: Codable, Identifiable, Hashable, Sendable {
     let mimeType: String
     let size: Int64?
     let fileExtension: String?
-    /// Tracks whether FFmini Music added the public `anyoneWithLink` permission so
-    /// stopping or editing a share does not revoke files the user already shared manually.
-    var madePublicByApp: Bool?
 
     init(
         id: String,
@@ -17,8 +14,7 @@ struct SharedTrackItem: Codable, Identifiable, Hashable, Sendable {
         title: String,
         mimeType: String,
         size: Int64?,
-        fileExtension: String?,
-        madePublicByApp: Bool? = nil
+        fileExtension: String?
     ) {
         self.id = id
         self.name = name
@@ -26,17 +22,15 @@ struct SharedTrackItem: Codable, Identifiable, Hashable, Sendable {
         self.mimeType = mimeType
         self.size = size
         self.fileExtension = fileExtension
-        self.madePublicByApp = madePublicByApp
     }
 
-    init(from item: DriveItem, madePublicByApp: Bool? = nil) {
+    init(from item: DriveItem) {
         self.id = item.id
         self.name = item.name
         self.title = item.displayTitle
         self.mimeType = item.mimeType
         self.size = item.size
         self.fileExtension = item.inferredExtension
-        self.madePublicByApp = madePublicByApp
     }
 
     var displayTitle: String {

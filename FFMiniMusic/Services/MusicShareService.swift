@@ -193,9 +193,7 @@ final class MusicShareService {
             statusMessage = nil
         }
 
-        let previousTracksByID: [String: SharedTrackItem] = Dictionary(
-            uniqueKeysWithValues: (currentManifest?.tracks ?? []).map { ($0.id, $0) }
-        )
+        let previousTrackIDs = Set((currentManifest?.tracks ?? []).map(\.id))
         let selectedIDs = Set(uniqueItems.map(\.id))
 
         // 1. Set public link permission (`allowFileDiscovery: false`) in batch on selected Drive tracks.
@@ -205,7 +203,7 @@ final class MusicShareService {
         statusMessage = initialShareText
         onStatus?(initialShareText)
 
-        let permissionResults = try await driveService.ensurePublicReadPermissions(
+        try await driveService.ensurePublicReadPermissions(
             fileIds: uniqueItems.map(\.id)
         ) { completed, total in
             let progressText = total > DriveBatchHTTP.maxBatchSize
@@ -215,29 +213,18 @@ final class MusicShareService {
             onStatus?(progressText)
         }
 
-        var manifestTracks: [SharedTrackItem] = []
-        manifestTracks.reserveCapacity(uniqueItems.count)
+        let manifestTracks = uniqueItems.map { SharedTrackItem(from: $0) }
 
-        for item in uniqueItems {
-            let madePublicByApp: Bool
-            if let existing = previousTracksByID[item.id] {
-                madePublicByApp = existing.madePublicByApp ?? true
-            } else {
-                madePublicByApp = permissionResults[item.id] ?? true
-            }
-            manifestTracks.append(SharedTrackItem(from: item, madePublicByApp: madePublicByApp))
-        }
+        // 2. Always make tracks removed from the sharing group private in Google Drive.
+        let removedTrackIDs = Array(previousTrackIDs.subtracting(selectedIDs))
 
-        // 2. Revert tracks removed from the sharing group back to private in batch if FFmini Music made them public.
-        let removedAppSharedIDs = previousTracksByID.values
-            .filter { !selectedIDs.contains($0.id) && ($0.madePublicByApp ?? true) }
-            .map(\.id)
-
-        if !removedAppSharedIDs.isEmpty {
-            let revertText = "Updating permissions for removed tracks..."
-            statusMessage = revertText
-            onStatus?(revertText)
-            await driveService.removePublicReadPermissions(fileIds: removedAppSharedIDs)
+        if !removedTrackIDs.isEmpty {
+            let privatizeText = removedTrackIDs.count == 1
+                ? "Making removed track private..."
+                : "Making removed tracks private..."
+            statusMessage = privatizeText
+            onStatus?(privatizeText)
+            await driveService.removePublicReadPermissions(fileIds: removedTrackIDs)
         }
 
         // 3. Upload / update `share.json` inside `FFmini Music Shares` in User A's Drive.
@@ -260,7 +247,7 @@ final class MusicShareService {
             folderId: shareFolderID,
             existingFileId: currentShare?.manifestFileId
         )
-        _ = try await driveService.ensurePublicReadPermission(fileId: manifestFileID)
+        try await driveService.ensurePublicReadPermission(fileId: manifestFileID)
 
         // 4. Register / update User A's single sharing group on `music.ffmini.com`.
         let linkStep = "Generating share link..."
@@ -325,7 +312,7 @@ final class MusicShareService {
                 folderId: shareFolderID,
                 existingFileId: existingShare.manifestFileId
             )
-            _ = try await driveService.ensurePublicReadPermission(fileId: manifestFileID)
+            try await driveService.ensurePublicReadPermission(fileId: manifestFileID)
             updatedManifest = manifest
         }
 
@@ -359,7 +346,7 @@ final class MusicShareService {
         guard let existingShare = currentShare, var manifest = currentManifest else {
             throw ShareError.shareNotFound
         }
-        guard let removedTrack = manifest.tracks.first(where: { $0.id == trackID }) else {
+        guard manifest.tracks.contains(where: { $0.id == trackID }) else {
             return existingShare
         }
         let remainingTracks = manifest.tracks.filter { $0.id != trackID }
@@ -387,7 +374,7 @@ final class MusicShareService {
             folderId: shareFolderID,
             existingFileId: existingShare.manifestFileId
         )
-        _ = try await driveService.ensurePublicReadPermission(fileId: manifestFileID)
+        try await driveService.ensurePublicReadPermission(fileId: manifestFileID)
 
         let idToken = try await validIDToken()
         let payload: [String: Any] = [
@@ -408,9 +395,8 @@ final class MusicShareService {
             throw ShareError.invalidServerResponse
         }
 
-        if removedTrack.madePublicByApp ?? true {
-            try? await driveService.removePublicReadPermission(fileId: trackID)
-        }
+        // Always make the removed track private in Google Drive (best-effort).
+        try? await driveService.removePublicReadPermission(fileId: trackID)
 
         currentShare = record
         currentManifest = manifest
@@ -418,8 +404,8 @@ final class MusicShareService {
         return record
     }
 
-    /// Stops sharing immediately: deletes the backend link, removes `share.json`, and reverts
-    /// tracks that FFmini Music made public back to private in Google Drive.
+    /// Stops sharing immediately: deletes the backend link, removes `share.json`, and makes
+    /// all shared tracks private in Google Drive.
     func stopSharing() async throws {
         isSaving = true
         errorMessage = nil
@@ -443,19 +429,16 @@ final class MusicShareService {
             try? await driveService.deleteDriveFile(fileId: manifestFileId)
         }
 
-        // 3. Revert audio tracks made public by FFmini Music back to private in batch (best-effort).
-        if let tracks = manifestToStop?.tracks {
-            let tracksToPrivatize = tracks.filter { $0.madePublicByApp ?? true }
-            if !tracksToPrivatize.isEmpty {
-                statusMessage = tracksToPrivatize.count == 1
-                    ? "Restoring track permissions..."
-                    : "Restoring permissions for \(tracksToPrivatize.count) tracks..."
-                await driveService.removePublicReadPermissions(
-                    fileIds: tracksToPrivatize.map(\.id)
-                ) { completed, total in
-                    if total > DriveBatchHTTP.maxBatchSize {
-                        self.statusMessage = "Restoring permissions (\(completed) of \(total))..."
-                    }
+        // 3. Make all shared audio tracks private in Google Drive in batch (best-effort).
+        if let tracks = manifestToStop?.tracks, !tracks.isEmpty {
+            statusMessage = tracks.count == 1
+                ? "Making track private..."
+                : "Making \(tracks.count) tracks private..."
+            await driveService.removePublicReadPermissions(
+                fileIds: tracks.map(\.id)
+            ) { completed, total in
+                if total > DriveBatchHTTP.maxBatchSize {
+                    self.statusMessage = "Making tracks private (\(completed) of \(total))..."
                 }
             }
         }
