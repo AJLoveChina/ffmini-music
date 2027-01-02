@@ -356,8 +356,10 @@ struct ShareMusicView: View {
                                     .font(.caption.weight(.semibold))
                                 Text(copiedRecently ? "Copied" : "Copy")
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(copiedRecently ? Color.green : Color.primary)
+                            .frame(minHeight: 16)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(
@@ -384,15 +386,20 @@ struct ShareMusicView: View {
                                 ProgressView()
                                     .controlSize(.small)
                                     .tint(.red)
+                                    .frame(width: 20, height: 20)
                                 Text(shareService.statusMessage ?? "Updating...")
                                     .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                             } else {
                                 Text("Stop Sharing")
                                     .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
                             }
                         }
                         .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 20)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                         .background(
                             Color.red.opacity(0.14),
@@ -782,18 +789,22 @@ struct ShareTrackPickerView: View {
                         if let progressText {
                             ProgressView()
                                 .controlSize(.small)
+                                .frame(width: 20, height: 20)
                             Text(progressText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         } else {
                             Text(selectedSummaryText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                         Spacer(minLength: 0)
                     }
+                    .frame(minHeight: 20)
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
 
@@ -802,6 +813,8 @@ struct ShareTrackPickerView: View {
                     } label: {
                         Text(primaryButtonTitle)
                             .font(.body.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
                     }
@@ -831,7 +844,7 @@ struct ShareTrackPickerView: View {
 
     private var primaryButtonTitle: String {
         if shareService.isSaving {
-            return progressText ?? "Saving..."
+            return isEditingExisting ? "Saving..." : "Creating Share Link..."
         }
         let count = selectedItems.count
         if isEditingExisting {
