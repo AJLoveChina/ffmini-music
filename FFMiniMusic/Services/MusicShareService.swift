@@ -448,13 +448,13 @@ final class MusicShareService {
             let tracksToPrivatize = tracks.filter { $0.madePublicByApp ?? true }
             if !tracksToPrivatize.isEmpty {
                 statusMessage = tracksToPrivatize.count == 1
-                    ? "Setting track back to private..."
-                    : "Setting \(tracksToPrivatize.count) tracks back to private..."
+                    ? "Restoring track permissions..."
+                    : "Restoring permissions for \(tracksToPrivatize.count) tracks..."
                 await driveService.removePublicReadPermissions(
                     fileIds: tracksToPrivatize.map(\.id)
                 ) { completed, total in
                     if total > DriveBatchHTTP.maxBatchSize {
-                        self.statusMessage = "Setting tracks back to private (\(completed) of \(total))..."
+                        self.statusMessage = "Restoring permissions (\(completed) of \(total))..."
                     }
                 }
             }

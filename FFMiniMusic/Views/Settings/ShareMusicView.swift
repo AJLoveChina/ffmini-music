@@ -148,7 +148,7 @@ struct ShareMusicView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Your share link will stop working immediately, and tracks shared by FFmini Music will be set back to private in Google Drive.")
+            Text("Your share link will stop working immediately, and previous Google Drive permissions will be restored.")
         }
         .alert(
             "Unable to Update Share",
@@ -411,7 +411,7 @@ struct ShareMusicView: View {
                 }
                 .padding(.vertical, 4)
             } footer: {
-                Text("Anyone with your link can view and download the shared files. Stopping sharing sets them back to private.")
+                Text("Anyone with your link can view and download these files. Stopping sharing restores previous Google Drive permissions.")
             }
 
             Section {
