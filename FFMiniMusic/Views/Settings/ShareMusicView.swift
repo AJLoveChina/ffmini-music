@@ -412,9 +412,10 @@ struct ShareMusicView: View {
                     Text("\(trackCount) \(trackCount == 1 ? "track" : "tracks") shared")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(tracks) { sharedTrack in
+                    ForEach(Array(tracks.enumerated()), id: \.element.id) { index, sharedTrack in
                         let displayTrack = resolvedTrack(for: sharedTrack, lookup: libraryTrackLookup)
                         SharedTrackRowCell(
+                            trackNumber: index + 1,
                             sharedTrack: sharedTrack,
                             displayTrack: displayTrack,
                             onDelete: {
@@ -534,27 +535,22 @@ struct ShareMusicView: View {
 }
 
 private struct SharedTrackRowCell: View {
+    let trackNumber: Int
     let sharedTrack: SharedTrackItem
     let displayTrack: Track
     let onDelete: () -> Void
 
-    @Environment(GoogleDriveService.self) private var driveService
     @Environment(MusicShareService.self) private var shareService
 
     var body: some View {
         let isRemoving = shareService.removingTrackIDs.contains(sharedTrack.id)
-        let isOfflineDownloaded = displayTrack.localRelativePath != nil
-            || driveService.isDownloadedOffline(fileId: sharedTrack.id)
-        let isCached = driveService.isCached(fileId: sharedTrack.id)
 
         HStack(spacing: 12) {
-            TrackSourceIndicatorView(
-                source: .googleDrive,
-                isOfflineDownloaded: isOfflineDownloaded,
-                isCached: isCached
-            )
-            .frame(width: 24, height: 24)
-            .opacity(isRemoving ? 0.5 : 1.0)
+            Text("\(trackNumber)")
+                .font(.caption.weight(.medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 24, alignment: .trailing)
+                .opacity(isRemoving ? 0.5 : 1.0)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(displayTrack.title)
@@ -614,7 +610,6 @@ struct ShareTrackPickerView: View {
     let isEditingExisting: Bool
     let onSaved: (RemoteShareRecord) -> Void
 
-    @Environment(GoogleDriveService.self) private var driveService
     @Environment(MusicShareService.self) private var shareService
     @Environment(\.dismiss) private var dismiss
 
@@ -699,11 +694,8 @@ struct ShareTrackPickerView: View {
                     } else if filteredTracks.isEmpty {
                         ContentUnavailableView.search(text: trimmedQuery)
                     } else {
-                        ForEach(filteredTracks) { entry in
+                        ForEach(Array(filteredTracks.enumerated()), id: \.element.id) { index, entry in
                             let isSelected = selectedIDs.contains(entry.id)
-                            let isOfflineDownloaded = entry.track.localRelativePath != nil
-                                || driveService.isDownloadedOffline(fileId: entry.id)
-                            let isCached = driveService.isCached(fileId: entry.id)
 
                             Button {
                                 toggleSelection(entry.id)
@@ -714,12 +706,10 @@ struct ShareTrackPickerView: View {
                                         .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                                         .frame(width: 24, height: 24)
 
-                                    TrackSourceIndicatorView(
-                                        source: entry.track.source,
-                                        isOfflineDownloaded: isOfflineDownloaded,
-                                        isCached: isCached
-                                    )
-                                    .frame(width: 24, height: 24)
+                                    Text("\(index + 1)")
+                                        .font(.caption.weight(.medium).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 24, alignment: .trailing)
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(entry.track.title)

@@ -146,6 +146,7 @@ struct TrackRowView: View, Equatable {
     let isPlaying: Bool
     let isLoading: Bool
     var showAlbumInSubtitle: Bool = true
+    var showPlaybackStateIcon: Bool = true
     var isOfflineDownloaded: Bool? = nil
     var isCached: Bool = false
     var downloadProgress: Double? = nil
@@ -174,7 +175,7 @@ struct TrackRowView: View, Equatable {
             }
 
             ZStack {
-                if isCurrentTrack {
+                if showPlaybackStateIcon && isCurrentTrack {
                     if isLoading {
                         ProgressView()
                             .controlSize(.small)

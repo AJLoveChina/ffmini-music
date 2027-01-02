@@ -1043,8 +1043,6 @@ private struct LibraryTrackRowCell: View {
 
     var body: some View {
         let isCurrentTrack = player.currentTrack?.id == track.id
-        let isPlaying = isCurrentTrack ? player.isPlaying : false
-        let isLoading = isCurrentTrack ? player.isLoading : false
         let driveFileId = track.driveFileId
         let isOfflineDownloaded = track.localRelativePath != nil
             || (driveFileId.map { driveService.isDownloadedOffline(fileId: $0) } ?? false)
@@ -1066,9 +1064,10 @@ private struct LibraryTrackRowCell: View {
             TrackRowView(
                 track: track,
                 isCurrentTrack: isCurrentTrack,
-                isPlaying: isPlaying,
-                isLoading: isLoading,
+                isPlaying: false,
+                isLoading: false,
                 showAlbumInSubtitle: false,
+                showPlaybackStateIcon: false,
                 isOfflineDownloaded: isOfflineDownloaded,
                 isCached: isCached,
                 downloadProgress: downloadProgress,
